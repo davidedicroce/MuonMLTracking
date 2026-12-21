@@ -1,815 +1,388 @@
 #!/usr/bin/env python3
-
 """
-Build per-track branch graphs for regression of (pt, eta, phi).
+Convert the track-candidate dumps of TrackCandidateDumperAlg (ROOT tree "TrackCandidates",
+Inference_EdgeClassifier/track_dumper) into packed graph parts (memory-mapped .npy) for train_TrackGraph.py.
 
-Pipeline
---------
-1. Read ROOT segment trees event-by-event.
-2. Build the same candidate graph used for edge classification:
-   - node features: [pos(3), dir(3), bucket(4)]  -> 10 dims
-   - candidate edges from sector window + delta-theta filter
-   - edge features: [dpos(3), dist(1), cosang(1), same_chamber(1), same_sector(1)] -> 7 dims
-3. Run the trained edge-classifier ONNX model on the candidate graph.
-4. Threshold predicted edge scores and build undirected connected components ("branches").
-5. For each branch:
-   - determine the majority segmentTruthPart among truth-bearing nodes
-   - determine muon charge from segmentTruthPDGId
-   - set regression target = (segmentTruthPt / q, segmentTruthEta, segmentTruthPhi)
-     from that majority truth particle, where q = -1 for PDGId=13 and q = +1 for PDGId=-13
-6. If multiple branches in the same event have the same majority segmentTruthPart,
-   keep only the branch with the largest number of nodes carrying that truth id
-   and discard the others.
-7. Write one H5 graph per surviving branch.
+What the dumps contain
+----------------------
+One tree entry per event. Every track candidate (= one seed) is already a graph, built in
+Athena by TrackGraphBuilder from the edge classifier's graph, exactly as the reco gives it to
+TrackGraphRegressorTool:
+  - node_<feature>   10 node features (the classifier's: pos_m(3), dir(3), bucket(4))
+  - edge_<feature>   7 edge features (the classifier model's own set: v2, or v1)
+  - node_cand / edge_cand / edge_src / edge_dst   graph structure (local node indices)
+  - cand_*           per-candidate labels, baseline start parameters, fit outcome
+  - truth_*          the owning truth particles (indexed by cand_truthIdx)
+Nothing is recomputed here: graphs, features and labels are copied as they are.
+
+Target (y_track = [q*pT [GeV], eta, phi])
+-----------------------------------------
+  --target ms      (default) the owner at its earliest sim hit in the candidate's segments,
+                   i.e. at the seed's front segment, where the fit's start parameters (whose
+                   q/p the regressor replaces) are defined: cand_truthMs_{ptq,eta,phi}.
+                   With this target keep MlMsTrackSeeder.RegressorMomentumLoss at 0 (its default).
+  --target vertex  the owner at the production vertex (the old regressor's target):
+                   truth_{ptq,eta,phi}[cand_truthIdx].
+
+Selection (defaults = what the regressor sees in the reco, with a usable label)
+------------------------------------------------------------------------------
+  --sources 0        0 = ML-seeder seeds (the regressor's input in the reco); 1 = the standard
+                     seeder's seeds on the same segments (source-1 duplicates of a source-0
+                     segment set are dropped unless --keep-duplicates)
+  --owner-pdg 13     |pdgId| of the owner ("any" for all owners); candidates without an owner
+                     (cand_truthIdx = -1, i.e. cand_class 2) have no target and are always dropped
+  --classes 0,1      0 = pure, 1 = partial
+  --min-purity, --min-nodes, --require-ms-node
+
+Output: one packed part per input ROOT file, <output-dir>/<input stem>.packed/ (format
+"trackgraph_packed_v1" of trackgraph_data.py: uncompressed .npy arrays that the trainer
+memory-maps), with G graphs, N nodes and E edges:
+  x [N,10] float32, edge_attr [E,7] float32, edge_index [2,E] int32 (local to its graph),
+  node_ptr [G+1] int64, edge_ptr [G+1] int64, y_track [G,3] float32
+  graph_info [G] (structured)  event, cand, event_hash (2), every cand_* branch (prefix dropped:
+                               source, class, purity, start_qOverP, fit_qOverP, truthMs_ptq, ...)
+                               and the owner's truth_* (truth_ptq, truth_pdgId, ...)
+  node_info [N] (structured)   fromOwner, truth_p, truth_qOverP, truth_eta, truth_phi
+  edge_info [E] (structured)   classifierScore
+  meta.json  x_feature_names, edge_attr_feature_names, edge_feature_set, target, y_track_names,
+             sample, source_root, selection, skipped, n_graphs, n_nodes, n_edges, n_events
+Graphs of one event are contiguous; TrackGraph_splitter.py splits by event.
 
 Example
 -------
-python -u TrackGraph_converter.py \
-  --input-dir /eos/project-f/fcc-ml/ddicroce/ATLAS_MuonSpectrometer/data/data_pu0_gsegments \
-  --pattern "MuonSegmentDump_*.root" \
-  --onnx-path ../MuonSegmentClassifier/onnx_eval_mpnn/best_segment_classifier_mpnn.onnx \
-  --output-dir ./data \
-  --output-name track_graphs_pu0 \
-  --edge-score-threshold 0.5 2>&1 | tee log_converter.txt
+python TrackGraph_converter.py \
+  --input "/eos/atlas/atlascerngroupdisk/det-muon/muonSW/data_ml/MuonTrackDump_mu200/TrackGraphDump_*.root" \
+  --output-dir /eos/atlas/atlascerngroupdisk/det-muon/muonSW/data_ml/track_graphs_mu200 \
+  --jobs 16 2>&1 | tee log_converter.txt
 """
 
 import argparse
+import concurrent.futures as cf
+import glob
+import json
 import os
 import re
-import glob
+import sys
+import time
 from pathlib import Path
-from collections import defaultdict, Counter
 
+import awkward as ak
 import numpy as np
 import uproot
-import h5py
-import onnxruntime as ort
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from trackgraph_data import PACKED_SUFFIX, is_packed_part, write_packed_part  # noqa: E402
 
-REQUIRED_SEGMENT_BRANCHES = [
-    "segmentDirectionX",
-    "segmentDirectionY",
-    "segmentDirectionZ",
-    "segmentPositionX",
-    "segmentPositionY",
-    "segmentPositionZ",
-    "CommonEventHash",
-    "segmentHasTruth",
-    "segmentTruthPart",
-    "segmentTruthPt",
-    "segmentTruthEta",
-    "segmentTruthPhi",
-    "segmentTruthPDGId",
-    "bucket_chamberIndex",
-    "bucket_layers",
-    "bucket_sector",
-    "bucket_segments",
+CONVERTER_VERSION = 3
+TREE_NAME = "TrackCandidates"
+
+NODE_FEATURE_NAMES = [
+    "segmentPositionX_m", "segmentPositionY_m", "segmentPositionZ_m",
+    "segmentDirectionX", "segmentDirectionY", "segmentDirectionZ",
+    "bucket_chamberIndex", "bucket_layers", "bucket_sector", "bucket_segments",
 ]
+EDGE_FEATURE_SETS = {
+    # the edge classifier's own features of the current model (SegmentEdgeClassifierTool v2)
+    "v2": ["deltaR_m", "meanR_deltaPhi_m", "deltaPositionZ_m", "distance_m", "cos_opening_angle",
+           "min_abs_cos_dir_displacement", "same_sector"],
+    # SegmentEdgeGraph::edgeFeatures (the first regressors' input)
+    "v1": ["deltaPositionX_m", "deltaPositionY_m", "deltaPositionZ_m", "distance_m", "cos_opening_angle",
+           "same_chamber", "same_sector"],
+}
+Y_TRACK_NAMES = ["ptq_GeV", "eta", "phi"]
+TARGET_BRANCHES = {
+    "ms": ("cand_truthMs_ptq", "cand_truthMs_eta", "cand_truthMs_phi"),
+    "vertex": ("truth_ptq", "truth_eta", "truth_phi"),
+}
+# graph structure, not copied to graph_info / node_info / edge_info
+STRUCTURE_BRANCHES = {"node_cand", "edge_cand", "edge_src", "edge_dst"}
 
 
-# ----------------------------
-# ROOT reading
-# ----------------------------
-
-def _normalize_keys(keys):
-    return {re.sub(r"\[.*\]/[A-Za-z]$", "", k): k for k in keys}
+def sample_name(path: Path) -> str:
+    return re.sub(r"_part\d+$", "", path.stem)
 
 
-def _open_segment_tree_auto(root_file: str, preferred_tree_names=("MuonSegmentDump",)):
-    if ":" in root_file and not root_file.strip().endswith(":"):
-        obj = uproot.open(root_file)
-        try:
-            _ = obj.num_entries
-        except Exception as e:
-            raise ValueError(f"Object selected by '{root_file}' is not a TTree.") from e
-        return obj
-
-    f = uproot.open(root_file)
-    trees = []
-    for name, obj in f.items():
-        short = name.split(";")[0]
-        try:
-            _ = obj.num_entries
-            trees.append((short, obj))
-        except Exception:
-            continue
-
-    if not trees:
-        raise ValueError(f"No TTrees found in '{root_file}'.")
-
-    def has_required(tobj):
-        clean = _normalize_keys(list(tobj.keys()))
-        return all(b in clean for b in REQUIRED_SEGMENT_BRANCHES)
-
-    for pref in preferred_tree_names:
-        for tname, tobj in trees:
-            if tname == pref and has_required(tobj):
-                return tobj
-
-    for tname, tobj in trees:
-        if has_required(tobj):
-            return tobj
-
-    raise ValueError("Could not find a TTree with required segment branches.")
+def info_dtype(dtype: np.dtype) -> np.dtype:
+    """HDF5-friendly storage type of a branch (bool as uint8)."""
+    return np.dtype(np.uint8) if dtype == np.bool_ else dtype
 
 
-def _read_segment_tree(root_file: str):
-    tree = _open_segment_tree_auto(root_file, preferred_tree_names=("MuonSegmentDump",))
-    clean = _normalize_keys(list(tree.keys()))
-    missing = [k for k in REQUIRED_SEGMENT_BRANCHES if k not in clean]
+def fill_value(dtype: np.dtype):
+    if np.issubdtype(dtype, np.floating):
+        return np.nan
+    if np.issubdtype(dtype, np.signedinteger):
+        return -1
+    return 0
+
+
+def flat(array) -> np.ndarray:
+    """Jagged per-event branch -> flat numpy array."""
+    return ak.to_numpy(ak.flatten(array, axis=1))
+
+
+def local_index(counts: np.ndarray) -> np.ndarray:
+    """0..n-1 within every group of the given sizes."""
+    total = int(counts.sum())
+    starts = np.repeat(np.cumsum(counts) - counts, counts)
+    return np.arange(total, dtype=np.int64) - starts
+
+
+def parse_int_list(text: str, what: str):
+    if text.strip().lower() in ("any", "all", ""):
+        return None
+    try:
+        return sorted({int(v) for v in text.split(",") if v.strip()})
+    except ValueError as exc:
+        raise SystemExit(f"--{what}: expected a comma-separated list of integers or 'any', got {text!r}") from exc
+
+
+def resolve_edge_features(branches, requested):
+    if requested:
+        names = EDGE_FEATURE_SETS.get(requested, None) or [n.strip() for n in requested.split(",") if n.strip()]
+        missing = [n for n in names if f"edge_{n}" not in branches]
+        if missing:
+            raise ValueError(f"edge features {missing} are not in the dump")
+        label = requested if requested in EDGE_FEATURE_SETS else "custom"
+        return label, names
+    for label, names in EDGE_FEATURE_SETS.items():
+        if all(f"edge_{n}" in branches for n in names):
+            return label, names
+    raise ValueError("the dump has neither the v2 nor the v1 edge features")
+
+
+def convert_file(root_path: str, out_dir: str, opts: dict) -> dict:
+    t0 = time.time()
+    root_path = Path(root_path)
+    out_path = Path(out_dir) / f"{root_path.stem}{PACKED_SUFFIX}"
+    if is_packed_part(out_path) and not opts["overwrite"]:
+        return {"file": str(root_path), "status": "skipped (output exists)", "out": str(out_path)}
+
+    tree = uproot.open(root_path)[TREE_NAME]
+    branches = {k.split("[")[0]: k for k in tree.keys()}
+    missing = [f"node_{n}" for n in NODE_FEATURE_NAMES if f"node_{n}" not in branches]
+    missing += [b for b in ("node_cand", "edge_cand", "edge_src", "edge_dst", "cand_source", "cand_truthIdx",
+                            "cand_nNodes", "cand_nEdges") if b not in branches]
+    missing += [b for b in TARGET_BRANCHES[opts["target"]] if b not in branches]
     if missing:
-        raise ValueError(f"Missing segment branches: {missing}")
+        raise ValueError(f"{root_path}: missing branches {missing}")
+    edge_set, edge_names = resolve_edge_features(branches, opts["edge_features"])
 
-    arrays = tree.arrays([clean[k] for k in REQUIRED_SEGMENT_BRANCHES], library="np")
-    td = {k: arrays[clean[k]] for k in REQUIRED_SEGMENT_BRANCHES}
+    cand_branches = sorted(b for b in branches if b.startswith("cand_"))
+    truth_branches = sorted(b for b in branches if b.startswith("truth_"))
+    node_info_branches = sorted(b for b in branches if b.startswith("node_") and b not in STRUCTURE_BRANCHES
+                                and b[5:] not in NODE_FEATURE_NAMES)
+    edge_info_branches = sorted(b for b in branches if b.startswith("edge_") and b not in STRUCTURE_BRANCHES
+                                and b[5:] not in EDGE_FEATURE_SETS["v2"] + EDGE_FEATURE_SETS["v1"])
+    read = (cand_branches + truth_branches + node_info_branches + edge_info_branches + sorted(STRUCTURE_BRANCHES)
+            + [f"node_{n}" for n in NODE_FEATURE_NAMES] + [f"edge_{n}" for n in edge_names])
+    entry_stop = opts["max_events"] if opts["max_events"] > 0 else None
+    arr = tree.arrays([branches[b] for b in read], library="ak", entry_stop=entry_stop)
+    arr = {b: arr[branches[b]] for b in read}
+    event_hash = None
+    if "CommonEventHash" in branches:
+        event_hash = np.asarray(tree[branches["CommonEventHash"]].array(library="np", entry_stop=entry_stop))
+        event_hash = event_hash.reshape(len(event_hash), -1).astype(np.uint64)
 
-    evh_arr = td["CommonEventHash"]
-    if isinstance(evh_arr, np.ndarray) and evh_arr.ndim == 2 and evh_arr.shape[1] == 1:
-        event_hashes = evh_arr[:, 0].astype(np.int64)
-    else:
-        event_hashes = np.asarray([int(np.ravel(x)[0]) for x in evh_arr], dtype=np.int64)
+    n_events = len(arr["cand_source"])
+    n_cand_ev = ak.to_numpy(ak.num(arr["cand_source"]))
+    n_node_ev = ak.to_numpy(ak.num(arr["node_cand"]))
+    n_edge_ev = ak.to_numpy(ak.num(arr["edge_cand"]))
+    n_truth_ev = ak.to_numpy(ak.num(arr["truth_pdgId"])) if "truth_pdgId" in arr else np.zeros(n_events, np.int64)
+    cand_off = np.cumsum(n_cand_ev) - n_cand_ev
+    truth_off = np.cumsum(n_truth_ev) - n_truth_ev
+    C = int(n_cand_ev.sum())
 
-    seen = set()
-    unique_hashes = []
-    for h in event_hashes:
-        if h not in seen:
-            seen.add(h)
-            unique_hashes.append(h)
-    unique_hashes = np.array(unique_hashes, dtype=np.int64)
+    # --- candidates
+    cand = {b[5:]: flat(arr[b]) for b in cand_branches}
+    cand["event"] = np.repeat(np.arange(n_events, dtype=np.int64), n_cand_ev)
+    cand["cand"] = local_index(n_cand_ev).astype(np.int16)
+    n_nodes = cand["nNodes"].astype(np.int64)
+    n_edges = cand["nEdges"].astype(np.int64)
 
-    ev_to_idx = defaultdict(list)
-    for i, h in enumerate(event_hashes):
-        ev_to_idx[int(h)].append(i)
+    # --- graph structure: nodes and edges are concatenated in candidate order
+    node_gc = np.repeat(cand_off, n_node_ev) + flat(arr["node_cand"]).astype(np.int64)
+    edge_gc = np.repeat(cand_off, n_edge_ev) + flat(arr["edge_cand"]).astype(np.int64)
+    if (np.any(np.diff(node_gc) < 0) or np.any(np.diff(edge_gc) < 0)
+            or not np.array_equal(np.bincount(node_gc, minlength=C), n_nodes)
+            or not np.array_equal(np.bincount(edge_gc, minlength=C), n_edges)):
+        raise ValueError(f"{root_path}: node/edge rows are not grouped by candidate as cand_nNodes/cand_nEdges say")
+    edge_src = flat(arr["edge_src"]).astype(np.int64)
+    edge_dst = flat(arr["edge_dst"]).astype(np.int64)
+    edge_nn = n_nodes[edge_gc]
+    if np.any(edge_src >= edge_nn) or np.any(edge_dst >= edge_nn):
+        raise ValueError(f"{root_path}: edge_src/edge_dst outside their candidate's nodes")
 
-    return td, ev_to_idx, unique_hashes
+    x_all = np.stack([flat(arr[f"node_{n}"]) for n in NODE_FEATURE_NAMES], axis=1).astype(np.float32)
+    ea_all = (np.stack([flat(arr[f"edge_{n}"]) for n in edge_names], axis=1).astype(np.float32)
+              if len(edge_src) else np.zeros((0, len(edge_names)), np.float32))
 
+    # --- owner truth, gathered per candidate
+    truth_idx = cand["truthIdx"].astype(np.int64)
+    owned = truth_idx >= 0
+    if np.any(truth_idx >= np.repeat(n_truth_ev, n_cand_ev)):
+        raise ValueError(f"{root_path}: cand_truthIdx outside truth_*")
+    tglob = np.where(owned, np.repeat(truth_off, n_cand_ev) + truth_idx, 0)
+    for b in truth_branches:
+        values = flat(arr[b])
+        dt = info_dtype(values.dtype)
+        col = np.full(C, fill_value(dt), dtype=dt)
+        if values.size:
+            col[owned] = values[tglob[owned]]
+        cand[b] = col
 
-def _first_scalar(x):
-    a = np.ravel(x)
-    if a.size == 0:
-        return None
-    return a[0]
+    # --- target
+    ycols = [b[5:] if b.startswith("cand_") else b for b in TARGET_BRANCHES[opts["target"]]]
+    y_all = np.stack([cand[c] for c in ycols], axis=1).astype(np.float32)
 
+    # --- selection
+    reasons = {}
+    sel = np.ones(C, dtype=bool)
 
-def _build_event_nodes(td, idxs):
-    """
-    Returns:
-      pos_m:     (N,3) float32
-      dir_u:     (N,3) float32
-      bucket:    (N,4) int64
-      has_truth: (N,)  int64
-      truth_id:  (N,)  int64
-      truth_pt:  (N,)  float32
-      truth_eta: (N,)  float32
-      truth_phi: (N,)  float32
-      truth_pdgid:(N,) int64
-    """
-    px, py, pz = [], [], []
-    dx, dy, dz = [], [], []
-    b_ch, b_lay, b_sec, b_seg = [], [], [], []
-    has_t, tid = [], []
-    tpt, teta, tphi, tpdgid = [], [], [], []
+    def cut(name, keep):
+        nonlocal sel
+        reasons[name] = int(np.count_nonzero(sel & ~keep))
+        sel &= keep
 
-    for i in idxs:
-        pxi = _first_scalar(td["segmentPositionX"][i])
-        pyi = _first_scalar(td["segmentPositionY"][i])
-        pzi = _first_scalar(td["segmentPositionZ"][i])
-        dxi = _first_scalar(td["segmentDirectionX"][i])
-        dyi = _first_scalar(td["segmentDirectionY"][i])
-        dzi = _first_scalar(td["segmentDirectionZ"][i])
-        if None in (pxi, pyi, pzi, dxi, dyi, dzi):
-            continue
+    source = cand["source"].astype(np.int64)
+    cut("source", np.isin(source, opts["sources"]))
+    if not opts["keep_duplicates"] and "duplicateOf" in cand:
+        cut("source-1 duplicate", ~((source == 1) & (cand["duplicateOf"] >= 0)))
+    cut("no owner", owned)
+    if opts["owner_pdg"] is not None and "truth_pdgId" in cand:
+        cut("owner pdg", np.isin(np.abs(cand["truth_pdgId"].astype(np.int64)), opts["owner_pdg"]))
+    if opts["classes"] is not None and "class" in cand:
+        cut("class", np.isin(cand["class"].astype(np.int64), opts["classes"]))
+    if opts["min_purity"] > 0:
+        cut("purity", cand["purity"] >= opts["min_purity"])
+    cut("nodes", n_nodes >= max(1, opts["min_nodes"]))
+    if opts["require_ms_node"] and "truthMs_node" in cand:
+        cut("MS target not a node", cand["truthMs_node"] >= 0)
+    cut("non-finite target", np.all(np.isfinite(y_all), axis=1))
+    cut("|ptq| = 0", np.abs(y_all[:, 0]) > 0)
+    bad_x = np.zeros(C, bool)
+    np.logical_or.at(bad_x, node_gc, ~np.all(np.isfinite(x_all), axis=1))
+    bad_e = np.zeros(C, bool)
+    if len(edge_gc):
+        np.logical_or.at(bad_e, edge_gc, ~np.all(np.isfinite(ea_all), axis=1))
+    cut("non-finite features", ~(bad_x | bad_e))
 
-        bchi = _first_scalar(td["bucket_chamberIndex"][i])
-        blayi = _first_scalar(td["bucket_layers"][i])
-        bseci = _first_scalar(td["bucket_sector"][i])
-        bsegi = _first_scalar(td["bucket_segments"][i])
-        if None in (bchi, blayi, bseci, bsegi):
-            bchi, blayi, bseci, bsegi = -1, -1, -1, -1
+    gidx = np.flatnonzero(sel)
+    node_keep = sel[node_gc]
+    edge_keep = sel[edge_gc] if len(edge_gc) else np.zeros(0, bool)
+    node_ptr = np.concatenate([[0], np.cumsum(n_nodes[gidx])]).astype(np.int64)
+    edge_ptr = np.concatenate([[0], np.cumsum(n_edges[gidx])]).astype(np.int64)
+    x = x_all[node_keep]
+    edge_attr = ea_all[edge_keep]
+    edge_index = np.stack([edge_src[edge_keep], edge_dst[edge_keep]]).astype(np.int32)
+    y_track = y_all[gidx]
 
-        hti = _first_scalar(td["segmentHasTruth"][i])
-        ht = 0 if hti is None else int(hti)
-
-        tidi = _first_scalar(td["segmentTruthPart"][i])
-        pti = _first_scalar(td["segmentTruthPt"][i])
-        etai = _first_scalar(td["segmentTruthEta"][i])
-        phii = _first_scalar(td["segmentTruthPhi"][i])
-        pdgidi = _first_scalar(td["segmentTruthPDGId"][i])
-
-        if ht == 0 or tidi is None:
-            t = -1
-        else:
-            t = int(tidi)
-
-        px.append(float(pxi)); py.append(float(pyi)); pz.append(float(pzi))
-        dx.append(float(dxi)); dy.append(float(dyi)); dz.append(float(dzi))
-        b_ch.append(int(bchi)); b_lay.append(int(blayi)); b_sec.append(int(bseci)); b_seg.append(int(bsegi))
-        has_t.append(ht); tid.append(t)
-
-        tpt.append(np.nan if pti is None else float(pti))
-        teta.append(np.nan if etai is None else float(etai))
-        tphi.append(np.nan if phii is None else float(phii))
-        tpdgid.append(0 if pdgidi is None else int(pdgidi))
-
-    if len(px) == 0:
-        return None
-
-    pos_mm = np.stack([px, py, pz], axis=1).astype(np.float32)
-    pos_m = pos_mm / 1000.0
-
-    dir_vec = np.stack([dx, dy, dz], axis=1).astype(np.float32)
-    n = np.linalg.norm(dir_vec, axis=1, keepdims=True)
-    n[n == 0] = 1.0
-    dir_u = dir_vec / n
-
-    bucket = np.stack([b_ch, b_lay, b_sec, b_seg], axis=1).astype(np.int64)
-    has_truth = np.asarray(has_t, dtype=np.int64)
-    truth_id = np.asarray(tid, dtype=np.int64)
-    truth_pt = np.asarray(tpt, dtype=np.float32)
-    truth_eta = np.asarray(teta, dtype=np.float32)
-    truth_phi = np.asarray(tphi, dtype=np.float32)
-    truth_pdgid = np.asarray(tpdgid, dtype=np.int64)
-
-    return pos_m, dir_u, bucket, has_truth, truth_id, truth_pt, truth_eta, truth_phi, truth_pdgid
-
-
-# ----------------------------
-# Candidate graph construction
-# ----------------------------
-
-def build_edges_sector_window(bucket_sector: np.ndarray, max_delta: int = 1, sector_mod: int = -1):
-    sec = np.asarray(bucket_sector, dtype=np.int64)
-    n = sec.shape[0]
-    if n < 2:
-        return np.zeros((2, 0), dtype=np.int64)
-
-    sec_to_nodes = defaultdict(list)
-    for i, s in enumerate(sec):
-        sec_to_nodes[int(s)].append(i)
-
-    def sec_dist(a, b):
-        d = abs(a - b)
-        if sector_mod and sector_mod > 0:
-            d = min(d, sector_mod - d)
-        return d
-
-    src_list = []
-    dst_list = []
-
-    for s, nodes_s in sec_to_nodes.items():
-        for delta in range(-max_delta, max_delta + 1):
-            t = s + delta
-            if sector_mod and sector_mod > 0:
-                t %= sector_mod
-
-            if t not in sec_to_nodes:
-                continue
-            if sec_dist(s, t) > max_delta:
-                continue
-
-            nodes_t = sec_to_nodes[t]
-
-            if s == t:
-                for i in nodes_s:
-                    for j in nodes_s:
-                        if i != j:
-                            src_list.append(i)
-                            dst_list.append(j)
-            else:
-                for i in nodes_s:
-                    for j in nodes_t:
-                        src_list.append(i)
-                        dst_list.append(j)
-
-    if len(src_list) == 0:
-        return np.zeros((2, 0), dtype=np.int64)
-
-    return np.stack(
-        [np.asarray(src_list, dtype=np.int64), np.asarray(dst_list, dtype=np.int64)],
-        axis=0,
-    )
-
-
-def filter_edges_by_delta_theta(edge_index: np.ndarray, dir_u: np.ndarray, max_delta_theta_deg: float):
-    if edge_index.shape[1] == 0:
-        return edge_index
-
-    src = edge_index[0]
-    dst = edge_index[1]
-
-    cosang = np.sum(dir_u[src] * dir_u[dst], axis=1)
-    cosang = np.clip(cosang, -1.0, 1.0)
-
-    theta_deg = np.degrees(np.arccos(cosang))
-    keep = np.abs(theta_deg) <= max_delta_theta_deg
-    return edge_index[:, keep]
-
-
-def edge_features(pos_m, dir_u, bucket, edge_index):
-    if edge_index.shape[1] == 0:
-        return np.zeros((0, 7), dtype=np.float32)
-
-    src = edge_index[0]
-    dst = edge_index[1]
-
-    dpos = (pos_m[dst] - pos_m[src]).astype(np.float32)
-    dist = np.linalg.norm(dpos, axis=1, keepdims=True).astype(np.float32)
-    cosang = np.sum(dir_u[src] * dir_u[dst], axis=1, keepdims=True).astype(np.float32)
-
-    same_ch = (bucket[src, 0] == bucket[dst, 0]).astype(np.float32).reshape(-1, 1)
-    same_sec = (bucket[src, 2] == bucket[dst, 2]).astype(np.float32).reshape(-1, 1)
-
-    return np.concatenate([dpos, dist, cosang, same_ch, same_sec], axis=1).astype(np.float32)
-
-
-# ----------------------------
-# Edge-classifier ONNX inference
-# ----------------------------
-
-def sigmoid(x):
-    x = np.asarray(x, dtype=np.float32)
-    return 1.0 / (1.0 + np.exp(-x))
-
-
-def make_onnx_session(onnx_path: str):
-    return ort.InferenceSession(onnx_path)
-
-
-def run_edge_onnx(sess, x, edge_index, edge_attr, output_is_probability: bool = False):
-    out = sess.run(
-        None,
+    selection = {k: opts[k] for k in ("target", "sources", "keep_duplicates", "owner_pdg", "classes", "min_purity",
+                                      "min_nodes", "require_ms_node")}
+    if event_hash is not None:
+        cand["event_hash"] = event_hash[cand["event"]]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_packed_part(
+        out_path,
+        {"x": x, "edge_attr": edge_attr, "edge_index": edge_index, "node_ptr": node_ptr, "edge_ptr": edge_ptr,
+         "y_track": y_track},
         {
-            "x": x.astype(np.float32),
-            "edge_index": edge_index.astype(np.int64),
-            "edge_attr": edge_attr.astype(np.float32),
+            "graph_info": {k: np.asarray(v)[gidx] for k, v in cand.items()},
+            "node_info": {b[5:]: flat(arr[b])[node_keep] for b in node_info_branches},
+            "edge_info": {b[5:]: flat(arr[b])[edge_keep] for b in edge_info_branches},
         },
-    )[0].reshape(-1)
-
-    if output_is_probability:
-        return out.astype(np.float32)
-    return sigmoid(out).astype(np.float32)
-
-
-# ----------------------------
-# Branch building from predicted edges
-# ----------------------------
-
-def build_graph_from_selected_edges(edge_index: np.ndarray, edge_scores: np.ndarray, threshold: float):
-    adj = defaultdict(set)
-    if edge_index.shape[1] == 0:
-        return adj
-
-    for (i, j), s in zip(edge_index.T, edge_scores):
-        if s >= threshold:
-            adj[int(i)].add(int(j))
-            adj[int(j)].add(int(i))
-    return adj
-
-
-def connected_components(adj, n_nodes: int):
-    visited = set()
-    comps = []
-
-    for i in range(n_nodes):
-        if i in visited:
-            continue
-        stack = [i]
-        comp = []
-        while stack:
-            u = stack.pop()
-            if u in visited:
-                continue
-            visited.add(u)
-            comp.append(u)
-            stack.extend(adj[u])
-        comps.append(sorted(comp))
-
-    return comps
-
-
-def subgraph_from_component(node_ids, x, pos_m, dir_u, bucket, edge_index, edge_attr):
-    """
-    Build branch subgraph with remapped node indices.
-    Keeps only edges whose src and dst are both in node_ids.
-    """
-    node_ids = np.asarray(sorted(node_ids), dtype=np.int64)
-    old_to_new = {int(old): new for new, old in enumerate(node_ids)}
-
-    x_sub = x[node_ids]
-    pos_sub = pos_m[node_ids]
-    dir_sub = dir_u[node_ids]
-    bucket_sub = bucket[node_ids]
-
-    if edge_index.shape[1] == 0:
-        edge_index_sub = np.zeros((2, 0), dtype=np.int64)
-        edge_attr_sub = np.zeros((0, edge_attr.shape[1]), dtype=np.float32)
-        return node_ids, x_sub, pos_sub, dir_sub, bucket_sub, edge_index_sub, edge_attr_sub
-
-    keep = np.isin(edge_index[0], node_ids) & np.isin(edge_index[1], node_ids)
-    edge_index_kept = edge_index[:, keep]
-    edge_attr_kept = edge_attr[keep]
-
-    if edge_index_kept.shape[1] == 0:
-        edge_index_sub = np.zeros((2, 0), dtype=np.int64)
-        edge_attr_sub = np.zeros((0, edge_attr.shape[1]), dtype=np.float32)
-        return node_ids, x_sub, pos_sub, dir_sub, bucket_sub, edge_index_sub, edge_attr_sub
-
-    remapped_src = np.asarray([old_to_new[int(i)] for i in edge_index_kept[0]], dtype=np.int64)
-    remapped_dst = np.asarray([old_to_new[int(i)] for i in edge_index_kept[1]], dtype=np.int64)
-    edge_index_sub = np.stack([remapped_src, remapped_dst], axis=0)
-
-    return node_ids, x_sub, pos_sub, dir_sub, bucket_sub, edge_index_sub, edge_attr_kept
-
-
-def majority_truth_for_branch(node_ids, has_truth, truth_id, truth_pt, truth_eta, truth_phi, truth_pdgid):
-    """
-    Returns dict with:
-      majority_truth_id
-      majority_count
-      branch_size
-      target (pt_over_q, eta, phi)
-
-    Majority is computed only over nodes with has_truth != 0 and truth_id >= 0.
-    For target values, take the median over nodes belonging to the majority truth_id.
-    Charge convention from PDGId:
-      mu-      :  PDGId =  13 -> q = -1
-      mu+      :  PDGId = -13 -> q = +1
-    Therefore:
-      pt_over_q = pt / q
-    """
-    node_ids = np.asarray(node_ids, dtype=np.int64)
-    valid = (has_truth[node_ids] != 0) & (truth_id[node_ids] >= 0)
-    valid_nodes = node_ids[valid]
-
-    if valid_nodes.size == 0:
-        return None
-
-    tids = truth_id[valid_nodes]
-    counts = Counter(int(t) for t in tids)
-    majority_tid, majority_count = max(counts.items(), key=lambda kv: (kv[1], -kv[0]))
-
-    maj_nodes = valid_nodes[truth_id[valid_nodes] == majority_tid]
-    if maj_nodes.size == 0:
-        return None
-
-    pt_vals = truth_pt[maj_nodes]
-    eta_vals = truth_eta[maj_nodes]
-    phi_vals = truth_phi[maj_nodes]
-    pdgid_vals = truth_pdgid[maj_nodes]
-
-    pt_vals = pt_vals[np.isfinite(pt_vals)]
-    eta_vals = eta_vals[np.isfinite(eta_vals)]
-    phi_vals = phi_vals[np.isfinite(phi_vals)]
-
-    if pt_vals.size == 0 or eta_vals.size == 0 or phi_vals.size == 0 or pdgid_vals.size == 0:
-        return None
-
-    # Determine the majority PDGId among the majority-truth nodes.
-    # Accept only the expected muon/anti-muon PDG ids.
-    pdgid_counter = Counter(int(x) for x in pdgid_vals if int(x) in (13, -13))
-    if len(pdgid_counter) == 0:
-        return None
-
-    majority_pdgid, _ = max(pdgid_counter.items(), key=lambda kv: (kv[1], -abs(kv[0]), -kv[0]))
-
-    if majority_pdgid == 13:
-        charge = -1.0
-    elif majority_pdgid == -13:
-        charge = +1.0
-    else:
-        return None
-    
-    # Target uses pt/q
-    pt_vals = pt_vals[np.abs(pt_vals) > 0]
-    if pt_vals.size == 0:
-        return None
-    pt_over_q_vals = pt_vals / charge
-    pt_over_q_vals /= 1000.0  # MeV -> GeV
-
-    target = np.asarray(
-        [
-            np.median(pt_over_q_vals).astype(np.float32),
-            np.median(eta_vals).astype(np.float32),
-            np.median(phi_vals).astype(np.float32),
-        ],
-        dtype=np.float32,
+        {
+            "converter_version": CONVERTER_VERSION,
+            "x_feature_names": NODE_FEATURE_NAMES,
+            "edge_attr_feature_names": edge_names,
+            "edge_feature_set": edge_set,
+            "target": opts["target"],
+            "y_track_names": Y_TRACK_NAMES,
+            "sample": sample_name(root_path),
+            "source_root": str(root_path.resolve()),
+            "selection": selection,
+            "skipped": reasons,
+            "n_events": n_events,
+        },
     )
+    return {"file": str(root_path), "status": "ok", "out": str(out_path), "events": n_events, "candidates": C,
+            "graphs": len(gidx), "nodes": len(x), "edges": int(edge_index.shape[1]), "skipped": reasons,
+            "edge_set": edge_set, "seconds": time.time() - t0}
 
-    return {
-        "majority_truth_id": int(majority_tid),
-        "majority_count": int(majority_count),
-        "branch_size": int(node_ids.size),
-        "majority_pdgid": int(majority_pdgid),
-        "charge": np.float32(charge),
-        "target": target,
-    }
-
-
-def deduplicate_branches_by_majority_truth(branch_records):
-    """
-    If multiple branches have the same majority_truth_id, keep only the one with:
-      1) larger majority_count
-      2) then larger branch_size
-      3) then lower original branch_idx
-    """
-    best_by_tid = {}
-
-    for rec in branch_records:
-        tid = rec["majority_truth_id"]
-        if tid not in best_by_tid:
-            best_by_tid[tid] = rec
-            continue
-
-        old = best_by_tid[tid]
-        new_key = (rec["majority_count"], rec["branch_size"], -rec["branch_idx"])
-        old_key = (old["majority_count"], old["branch_size"], -old["branch_idx"])
-        if new_key > old_key:
-            best_by_tid[tid] = rec
-
-    kept = list(best_by_tid.values())
-    kept.sort(key=lambda r: r["branch_idx"])
-    return kept
-
-
-# ----------------------------
-# H5 writing
-# ----------------------------
-
-def _write_branch_group(
-    g,
-    *,
-    event_hash: int,
-    branch_idx: int,
-    original_node_ids: np.ndarray,
-    x: np.ndarray,
-    pos_m: np.ndarray,
-    dir_u: np.ndarray,
-    bucket: np.ndarray,
-    edge_index: np.ndarray,
-    edge_attr: np.ndarray,
-    y_track: np.ndarray,
-    majority_truth_id: int,
-    majority_count: int,
-    branch_size: int,
-    majority_pdgid: int,
-    charge: float,
-):
-    g.attrs["event_hash"] = int(event_hash)
-    g.attrs["branch_idx"] = int(branch_idx)
-    g.attrs["majority_truth_id"] = int(majority_truth_id)
-    g.attrs["majority_count"] = int(majority_count)
-    g.attrs["branch_size"] = int(branch_size)
-    g.attrs["majority_pdgid"] = int(majority_pdgid)
-    g.attrs["charge"] = float(charge)
-
-    g.create_dataset("original_node_ids", data=original_node_ids.astype(np.int64), compression="gzip", compression_opts=4)
-    g.create_dataset("x", data=x.astype(np.float32), compression="gzip", compression_opts=4)
-    g.create_dataset("pos_m", data=pos_m.astype(np.float32), compression="gzip", compression_opts=4)
-    g.create_dataset("dir_u", data=dir_u.astype(np.float32), compression="gzip", compression_opts=4)
-    g.create_dataset("bucket", data=bucket.astype(np.int64), compression="gzip", compression_opts=4)
-    g.create_dataset("edge_index", data=edge_index.astype(np.int64), compression="gzip", compression_opts=4)
-    g.create_dataset("edge_attr", data=edge_attr.astype(np.float32), compression="gzip", compression_opts=4)
-    # y_track = [pt_over_q, eta, phi]
-    g.create_dataset("y_track", data=y_track.astype(np.float32), compression="gzip", compression_opts=4)
-
-
-def _open_new_part(output_dir: Path, output_name: str, part_idx: int):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    out_path = output_dir / f"{output_name}_part{part_idx:04d}.h5"
-    h5 = h5py.File(out_path, "w")
-    h5.attrs["n_graphs_written"] = 0
-    h5.create_group("graphs")
-    return h5, out_path
-
-
-# ----------------------------
-# Main
-# ----------------------------
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--input-dir", required=True, help="Directory with ROOT files")
-    ap.add_argument("--pattern", default="*.root", help="Glob pattern")
-    ap.add_argument("--onnx-path", required=True, help="Edge-classifier ONNX path")
-    ap.add_argument("--output-dir", required=True, help="Directory for output H5 files")
-    ap.add_argument("--output-name", required=True, help="Base name for output H5 files")
-    ap.add_argument("--max-events", type=int, default=-1, help="Global cap across all ROOT files (-1 = all)")
-    ap.add_argument("--graphs-per-part", type=int, default=10000, help="Max branch-graphs per H5 part")
-
-    ap.add_argument("--edge-score-threshold", type=float, default=0.5, help="Threshold on edge-classifier score")
-    ap.add_argument("--onnx-output-probability", action="store_true",
-                    help="Set if ONNX already outputs probabilities instead of logits")
-
-    ap.add_argument("--max-delta-theta-deg", type=float, default=35.0,
-                    help="Keep candidate edges only if delta-theta <= this")
-    ap.add_argument("--max-delta-sector", type=int, default=1,
-                    help="Keep candidate edges only if |sector_i - sector_j| <= this")
-    ap.add_argument("--sector-mod", type=int, default=16,
-                    help="Optional wrap-around for sectors; -1 disables")
-    ap.add_argument("--min-branch-size", type=int, default=2,
-                    help="Discard predicted branches smaller than this number of nodes")
-
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--input", required=True, nargs="+", help="TrackGraphDump ROOT files or globs")
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--target", choices=sorted(TARGET_BRANCHES), default="ms")
+    ap.add_argument("--sources", default="0", help="cand_source values to keep (0 ML seeds, 1 standard seeds)")
+    ap.add_argument("--keep-duplicates", action="store_true",
+                    help="keep source-1 seeds with the same segment set as a source-0 seed")
+    ap.add_argument("--owner-pdg", default="13", help="|pdgId| of the owner, comma-separated, or 'any'")
+    ap.add_argument("--classes", default="0,1", help="cand_class values (0 pure, 1 partial), or 'any'")
+    ap.add_argument("--min-purity", type=float, default=0.0)
+    ap.add_argument("--min-nodes", type=int, default=1)
+    ap.add_argument("--require-ms-node", action="store_true",
+                    help="keep only candidates whose MS-target segment is a graph node (cand_truthMs_node >= 0)")
+    ap.add_argument("--edge-features", default="",
+                    help="v2, v1 or comma-separated names (default: v2 if the dump has it, else v1)")
+    ap.add_argument("--max-events", type=int, default=-1, help="events per file (-1 = all)")
+    ap.add_argument("--jobs", type=int, default=1, help="files converted in parallel")
+    ap.add_argument("--overwrite", action="store_true", help="rewrite outputs that already exist")
     args = ap.parse_args()
 
-    files = sorted(glob.glob(os.path.join(args.input_dir, args.pattern)))
+    files = sorted({p for pattern in args.input for p in glob.glob(pattern)})
     if not files:
-        raise SystemExit(f"No ROOT files matched: {os.path.join(args.input_dir, args.pattern)}")
+        raise SystemExit(f"No ROOT files matched {args.input}")
+    sources = parse_int_list(args.sources, "sources")
+    opts = {
+        "target": args.target,
+        "sources": sources if sources is not None else [0, 1],
+        "keep_duplicates": bool(args.keep_duplicates),
+        "owner_pdg": parse_int_list(args.owner_pdg, "owner-pdg"),
+        "classes": parse_int_list(args.classes, "classes"),
+        "min_purity": float(args.min_purity),
+        "min_nodes": int(args.min_nodes),
+        "require_ms_node": bool(args.require_ms_node),
+        "edge_features": args.edge_features.strip(),
+        "max_events": int(args.max_events),
+        "overwrite": bool(args.overwrite),
+    }
+    print(f"[i] {len(files)} file(s) -> {args.output_dir}")
+    print(f"[i] selection: {json.dumps({k: v for k, v in opts.items() if k != 'overwrite'})}")
 
-    sess = make_onnx_session(args.onnx_path)
-
-    output_dir = Path(args.output_dir)
-    output_name = args.output_name
-    part_idx = 1
-    h5, out_path = _open_new_part(output_dir, output_name, part_idx)
-
-    graphs_grp = h5["graphs"]
-    print(f"[i] writing {out_path}")
-
-    total_graphs_written = 0
-    written_in_part = 0
-    total_events_seen = 0
-    skipped_events = 0
-    skipped_branches = 0
-
-    for root_path in files:
-        print(f"[i] reading {root_path}")
-        try:
-            td, ev_to_idx, uniq = _read_segment_tree(root_path)
-        except Exception as e:
-            print(f"[!] skip file (failed to read tree): {root_path} :: {e}")
-            continue
-
-        for evh in uniq:
-            if args.max_events > 0 and total_events_seen >= args.max_events:
-                h5.attrs["skipped_events"] = skipped_events
-                h5.attrs["skipped_branches"] = skipped_branches
-                h5.close()
-                print(f"[done] reached --max-events={args.max_events}; wrote {total_graphs_written} branch-graphs")
-                return
-
-            total_events_seen += 1
-
-            idxs = np.asarray(ev_to_idx[int(evh)], dtype=np.int64)
-            nodes = _build_event_nodes(td, idxs)
-            if nodes is None:
-                skipped_events += 1
-                continue
-
-            pos_m, dir_u, bucket, has_truth, truth_id, truth_pt, truth_eta, truth_phi, truth_pdgid = nodes
-            n_nodes = pos_m.shape[0]
-            if n_nodes < 2:
-                skipped_events += 1
-                continue
-
-            x = np.concatenate([pos_m, dir_u, bucket.astype(np.float32)], axis=1).astype(np.float32)
-
-            edge_index = build_edges_sector_window(
-                bucket_sector=bucket[:, 2],
-                max_delta=args.max_delta_sector,
-                sector_mod=(args.sector_mod if args.sector_mod > 0 else -1),
-            )
-            edge_index = filter_edges_by_delta_theta(
-                edge_index=edge_index,
-                dir_u=dir_u,
-                max_delta_theta_deg=args.max_delta_theta_deg,
-            )
-
-            if edge_index.shape[1] == 0:
-                skipped_events += 1
-                continue
-
-            edge_attr = edge_features(pos_m, dir_u, bucket, edge_index)
-
+    totals = {"events": 0, "candidates": 0, "graphs": 0, "nodes": 0, "edges": 0}
+    skipped_total, failed, edge_sets = {}, [], set()
+    with cf.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futures = {pool.submit(convert_file, f, args.output_dir, opts): f for f in files}
+        for fut in cf.as_completed(futures):
+            f = futures[fut]
             try:
-                edge_scores = run_edge_onnx(
-                    sess,
-                    x=x,
-                    edge_index=edge_index,
-                    edge_attr=edge_attr,
-                    output_is_probability=args.onnx_output_probability,
-                )
-            except Exception as e:
-                print(f"[!] ONNX failed for event {int(evh)} :: {e}")
-                skipped_events += 1
+                res = fut.result()
+            except Exception as exc:
+                failed.append((f, f"{type(exc).__name__}: {exc}"))
+                print(f"[FAIL] {f} :: {type(exc).__name__}: {exc}", flush=True)
                 continue
-
-            adj = build_graph_from_selected_edges(
-                edge_index=edge_index,
-                edge_scores=edge_scores,
-                threshold=args.edge_score_threshold,
-            )
-            components = connected_components(adj, n_nodes)
-            components = [c for c in components if len(c) >= args.min_branch_size]
-
-            if len(components) == 0:
-                skipped_events += 1
+            if res["status"] != "ok":
+                print(f"[skip] {f} :: {res['status']}", flush=True)
                 continue
+            for k in totals:
+                totals[k] += res[k]
+            for k, v in res["skipped"].items():
+                skipped_total[k] = skipped_total.get(k, 0) + v
+            edge_sets.add(res["edge_set"])
+            print(f"[ok] {Path(res['out']).name}: events={res['events']} candidates={res['candidates']} "
+                  f"graphs={res['graphs']} nodes={res['nodes']} edges={res['edges']} ({res['seconds']:.1f}s)",
+                  flush=True)
 
-            branch_records = []
-            selected_edge_mask = edge_scores >= args.edge_score_threshold
-            selected_edge_index = edge_index[:, selected_edge_mask]
-            selected_edge_attr = edge_attr[selected_edge_mask]
-
-            for branch_idx, comp_nodes in enumerate(components):
-                maj = majority_truth_for_branch(
-                    node_ids=comp_nodes,
-                    has_truth=has_truth,
-                    truth_id=truth_id,
-                    truth_pt=truth_pt,
-                    truth_eta=truth_eta,
-                    truth_phi=truth_phi,
-                    truth_pdgid=truth_pdgid,
-                )
-                if maj is None:
-                    skipped_branches += 1
-                    continue
-
-                (
-                    original_node_ids,
-                    x_sub,
-                    pos_sub,
-                    dir_sub,
-                    bucket_sub,
-                    edge_index_sub,
-                    edge_attr_sub,
-                ) = subgraph_from_component(
-                    node_ids=comp_nodes,
-                    x=x,
-                    pos_m=pos_m,
-                    dir_u=dir_u,
-                    bucket=bucket,
-                    edge_index=selected_edge_index,
-                    edge_attr=selected_edge_attr,
-                )
-
-                if x_sub.shape[0] < args.min_branch_size:
-                    skipped_branches += 1
-                    continue
-
-                branch_records.append(
-                    {
-                        "branch_idx": branch_idx,
-                        "original_node_ids": original_node_ids,
-                        "x": x_sub,
-                        "pos_m": pos_sub,
-                        "dir_u": dir_sub,
-                        "bucket": bucket_sub,
-                        "edge_index": edge_index_sub,
-                        "edge_attr": edge_attr_sub,
-                        "y_track": maj["target"],
-                        "majority_truth_id": maj["majority_truth_id"],
-                        "majority_count": maj["majority_count"],
-                        "branch_size": maj["branch_size"],
-                        "majority_pdgid": maj["majority_pdgid"],
-                        "charge": maj["charge"],
-                    }
-                )
-
-            if len(branch_records) == 0:
-                skipped_events += 1
-                continue
-
-            branch_records = deduplicate_branches_by_majority_truth(branch_records)
-
-            for rec in branch_records:
-                if written_in_part >= args.graphs_per_part:
-                    h5.attrs["skipped_events"] = skipped_events
-                    h5.attrs["skipped_branches"] = skipped_branches
-                    h5.close()
-                    part_idx += 1
-                    h5, out_path = _open_new_part(output_dir, output_name, part_idx)
-                    graphs_grp = h5["graphs"]
-                    print(f"[i] writing {out_path}")
-                    written_in_part = 0
-
-                g = graphs_grp.create_group(f"{total_graphs_written:07d}")
-                _write_branch_group(
-                    g,
-                    event_hash=int(evh),
-                    branch_idx=int(rec["branch_idx"]),
-                    original_node_ids=rec["original_node_ids"],
-                    x=rec["x"],
-                    pos_m=rec["pos_m"],
-                    dir_u=rec["dir_u"],
-                    bucket=rec["bucket"],
-                    edge_index=rec["edge_index"],
-                    edge_attr=rec["edge_attr"],
-                    y_track=rec["y_track"],
-                    majority_truth_id=int(rec["majority_truth_id"]),
-                    majority_count=int(rec["majority_count"]),
-                    branch_size=int(rec["branch_size"]),
-                    majority_pdgid=int(rec["majority_pdgid"]),
-                    charge=float(rec["charge"]),
-                )
-
-                total_graphs_written += 1
-                written_in_part += 1
-                h5.attrs["n_graphs_written"] = int(h5.attrs["n_graphs_written"]) + 1
-
-    h5.attrs["skipped_events"] = skipped_events
-    h5.attrs["skipped_branches"] = skipped_branches
-    h5.close()
-    print(f"[done] wrote {total_graphs_written} branch-graphs across all files")
+    print(f"[done] {totals}")
+    print(f"[done] candidates removed, by first failing cut: {skipped_total}")
+    if len(edge_sets) > 1:
+        print(f"[!] the inputs mix edge feature sets {sorted(edge_sets)}: do not train on them together")
+    if failed:
+        print(f"[!] {len(failed)} file(s) failed:")
+        for f, err in failed:
+            print(f"    {f} :: {err}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

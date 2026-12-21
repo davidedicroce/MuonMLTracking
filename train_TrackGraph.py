@@ -11,6 +11,43 @@ Main changes vs v1:
 - Optional manual target weights allow you to stop one component from dominating.
 
 The rest of the data format and most CLI conventions are kept close to v1.
+
+Data
+----
+--data-glob takes the packed parts of TrackGraph_converter.py (<stem>.packed directories of
+memory-mapped .npy arrays from the Athena track-candidate dumps, trackgraph_data.py) or the legacy
+/graphs/<id> H5 files; --split-file is the .npz of TrackGraph_splitter.py for the same glob.
+With packed parts the checkpoint records the
+feature names (x_feature_names, edge_attr_feature_names) and the target definition, which
+export_TrackGraph_onnx.py writes into the ONNX metadata read by TrackGraphRegressorTool.
+
+Model inputs and heads (all computed inside the model, so part of the ONNX graph)
+-------------------------------------------------------------------------------
+--bending-features   signed r-z bending angles on every edge
+--front-node         mark the seed's front segment (node flag, readout next to the pooling)
+--canonical-frame    rotate every graph into its front segment's toroid octant (octant edges in
+                     the sector gaps), octant_mirror also z -> -z with the charge flipped; angle
+                     features in float32 instead of the cosines, float32 node encoder
+--reflect-augment    training augmentation: phi reflection (the third toroid symmetry)
+--pt-head            ptq: q*pT; qop: q/p; qop_linear: q/p linear in the bending angles with
+                     learned coefficients. The q/p heads train on q/p and output q*pT as
+                     1/(q/p cosh eta), so that Athena's p = |q*pT| cosh(eta) is exactly 1/|q/p|
+--anchored-angles    eta and phi as residuals on the front segment's direction eta / position phi
+--qop-uncertainty    q/p heads: per-candidate sigma of q/p, q/p trained on its likelihood (gaussian,
+                     laplace; --nll-beta); extra ONNX output prediction_sigma. The epoch line reports
+                     sigma_cov68, the fraction of candidates within 1 sigma (68.3% if calibrated,
+                     75.7% for laplace)
+Old checkpoints (without these keys) load as ptq head, no frame, no anchors.
+The epoch line also reports qop_low_mape (MAPE of Athena's q/p below --low-pt-threshold, each
+graph capped at 100%) and
+q_flip (charge flips), the fair comparison between the q*pT and q/p heads.
+
+Example
+-------
+torchrun --standalone --nproc_per_node=1 train_TrackGraph.py \
+  --data-glob "/eos/atlas/atlascerngroupdisk/det-muon/muonSW/data_ml/track_graphs_mu200/TrackGraphDump_*.packed" \
+  --split-file /eos/atlas/atlascerngroupdisk/det-muon/muonSW/data_ml/track_graphs_mu200/split_track_graphs_mu200_seed12345.npz \
+  --save-dir ./ckpts --epochs 100 --batch-size 256 --num-workers 8 --wandb-mode disabled
 """
 
 import argparse
@@ -24,6 +61,7 @@ import math
 import os
 import random
 import signal
+import sys
 import threading
 import time
 import traceback
@@ -51,6 +89,9 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
 import wandb
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import trackgraph_data  # noqa: E402  (packed data format, next to this script)
 
 
 # Runtime resources are explicitly registered so an interrupt can shut down
@@ -203,6 +244,8 @@ def _ordered_h5_names(paths) -> List[str]:
 
 def _dataset_graph_counts_by_file(ds) -> List[int]:
     """Count indexed graphs per H5 file without reopening the files."""
+    if hasattr(ds, "graph_counts_by_file"):
+        return ds.graph_counts_by_file()
     counts = [0] * len(ds.h5_paths)
     for file_idx, _graph_key in ds.index:
         counts[int(file_idx)] += 1
@@ -657,6 +700,149 @@ class H5TrackGraphDataset(Dataset):
             f"{self.h5_paths[fi]} :: graphs/{k}; "
             f"last error: {type(last_err).__name__}: {last_err}"
         ) from last_err
+
+
+class PackedTrackGraphDataset(Dataset):
+    """
+    Packed parts of TrackGraph_converter.py (<stem>.packed directories, trackgraph_data.py): every
+    array is an uncompressed .npy file that each process memory-maps once, so reading a graph is a
+    few numpy slices and all workers and DDP ranks on a node share the page cache. Graph i of a part
+    has nodes node_ptr[i]:node_ptr[i+1] and edges edge_ptr[i]:edge_ptr[i+1] (edge_index local to it).
+
+    meta.json names the features (x_feature_names, edge_attr_feature_names) and the target; they
+    must agree across parts and are stored in the checkpoint for the ONNX export.
+    """
+
+    def __init__(
+        self,
+        part_paths,
+        *,
+        h5_index_retries: int = 5,
+        h5_index_retry_sleep: float = 0.5,
+        h5_open_retries: int = 8,
+        h5_open_retry_sleep: float = 0.5,
+        bad_graphs_file: Optional[str] = None,
+        **_unused_h5_options,
+    ):
+        self.h5_paths = [str(p) for p in part_paths]  # name kept for the split checks and quarantine records
+        if not self.h5_paths:
+            raise ValueError("No packed parts provided.")
+        self.open_retries = int(h5_open_retries)
+        self.open_retry_sleep = float(h5_open_retry_sleep)
+        counts: List[int] = []
+        meta0: Optional[Dict[str, Any]] = None
+        for p in self.h5_paths:
+            last_err: Optional[BaseException] = None
+            meta = None
+            for attempt in range(max(1, int(h5_index_retries))):
+                try:
+                    meta = trackgraph_data.read_meta(p)
+                    break
+                except Exception as e:
+                    last_err = e
+                    if not _is_retryable_h5_error(e) or attempt + 1 >= int(h5_index_retries):
+                        break
+                    _sleep_h5_retry(attempt, h5_index_retry_sleep)
+            if meta is None:
+                if bad_graphs_file:
+                    _append_line_atomic(bad_graphs_file, json.dumps(
+                        {"where": "packed_index", "source_path": p, "error": _jsonable_error(last_err)},
+                        sort_keys=True))
+                raise H5DatasetIndexError(
+                    f"[packed-index] Cannot read {p}/meta.json: {type(last_err).__name__}: {last_err}"
+                ) from last_err
+            if meta0 is None:
+                meta0 = meta
+            elif any(meta.get(k) != meta0.get(k) for k in ("x_feature_names", "edge_attr_feature_names", "target")):
+                raise ValueError(
+                    f"{p} has other features or another target than {self.h5_paths[0]}. "
+                    "Convert all parts with the same options."
+                )
+            counts.append(int(meta["n_graphs"]))
+        self._counts = np.asarray(counts, dtype=np.int64)
+        self._starts = np.concatenate([[0], np.cumsum(self._counts)]).astype(np.int64)
+        if int(self._starts[-1]) == 0:
+            raise ValueError("No graphs found in the packed parts.")
+        assert meta0 is not None
+        self.x_feature_names = trackgraph_data.feature_names(meta0, "x_feature_names")
+        self.edge_attr_feature_names = trackgraph_data.feature_names(meta0, "edge_attr_feature_names")
+        self.target = meta0.get("target") or None
+        self.y_track_names = trackgraph_data.feature_names(meta0, "y_track_names")
+        self.edge_feature_set = meta0.get("edge_feature_set") or None
+        self._parts: Dict[int, Dict[str, np.ndarray]] = {}
+        self._pid = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_parts"] = {}
+        state["_pid"] = None
+        return state
+
+    def __len__(self):
+        return int(self._starts[-1])
+
+    def graph_counts_by_file(self) -> List[int]:
+        return [int(c) for c in self._counts]
+
+    def locate(self, idx) -> Tuple[int, int]:
+        """Global graph index -> (part index, graph index in the part)."""
+        idx = int(idx)
+        if idx < 0:
+            idx += len(self)
+        if not 0 <= idx < len(self):
+            raise IndexError(f"graph index {idx} out of range for {len(self)} graphs")
+        fi = int(np.searchsorted(self._starts, idx, side="right") - 1)
+        return fi, idx - int(self._starts[fi])
+
+    def _close_files(self):
+        self._parts = {}
+
+    def part(self, fi: int) -> Dict[str, np.ndarray]:
+        """The memory-mapped arrays of part fi (opened once per process)."""
+        pid = os.getpid()
+        if self._pid != pid:
+            self._parts = {}
+            self._pid = pid
+        arrays = self._parts.get(fi)
+        if arrays is None:
+            last_err: Optional[BaseException] = None
+            for attempt in range(max(1, self.open_retries)):
+                try:
+                    arrays = trackgraph_data.open_part(self.h5_paths[fi])
+                    break
+                except Exception as e:
+                    last_err = e
+                    if not _is_retryable_h5_error(e) or attempt + 1 >= self.open_retries:
+                        raise OSError(f"Cannot open packed part {self.h5_paths[fi]}: "
+                                      f"{type(e).__name__}: {e}") from e
+                    _sleep_h5_retry(attempt, self.open_retry_sleep)
+            self._parts[fi] = arrays
+        return arrays
+
+    def __getitem__(self, idx):
+        fi, local = self.locate(idx)
+        x, edge_index, edge_attr, y = trackgraph_data.read_graph(self.part(fi), local)
+        return {
+            "x": torch.from_numpy(x),
+            "edge_index": torch.from_numpy(edge_index),
+            "edge_attr": torch.from_numpy(edge_attr),
+            "y_track": torch.from_numpy(y),
+            "graph_key": f"{local:08d}",
+            "source_path": self.h5_paths[fi],
+        }
+
+
+def make_track_graph_dataset(paths, **kwargs):
+    """Packed parts (TrackGraph_converter.py) or legacy /graphs/<id> H5 files."""
+    paths = [str(p) for p in paths]
+    if not paths:
+        raise ValueError("No input files provided.")
+    packed = [trackgraph_data.is_packed_part(p) for p in paths]
+    if all(packed):
+        return PackedTrackGraphDataset(paths, **kwargs)
+    if any(packed):
+        raise ValueError("--data-glob mixes packed parts and H5 files")
+    return H5TrackGraphDataset(paths, **kwargs)
 
 
 def collate_one(batch):
@@ -1459,6 +1645,221 @@ class EdgeMPNNLayer(nn.Module):
         return self.norm(h + h_upd)
 
 
+# ----------------------------
+# Derived graph inputs and output heads
+# ----------------------------
+# Computed inside the model from the inputs Athena hands to the ONNX model (x, edge_index, batch),
+# so they are part of the exported graph and TrackGraphRegressorTool needs no change: it passes
+# exactly the edge classifier's node and edge features and gets (q*pT, eta, phi) back.
+
+BENDING_FEATURE_NAMES = ("bend_dtheta_rz", "bend_alpha_src", "bend_alpha_dst")
+POSITION_FEATURES = ("segmentPositionX_m", "segmentPositionY_m", "segmentPositionZ_m")
+DIRECTION_FEATURES = ("segmentDirectionX", "segmentDirectionY", "segmentDirectionZ")
+SECTOR_FEATURE = "bucket_sector"
+# features of the legacy H5 files, which carry no names
+LEGACY_X_FEATURE_NAMES = POSITION_FEATURES + DIRECTION_FEATURES + (
+    "bucket_chamberIndex", "bucket_layers", SECTOR_FEATURE, "bucket_segments")
+LEGACY_EDGE_FEATURE_NAMES = ("deltaPositionX_m", "deltaPositionY_m", "deltaPositionZ_m", "distance_m",
+                             "cos_opening_angle", "same_chamber", "same_sector")
+FRONT_NODE_MODES = ("none", "flag", "readout", "both")
+# pt slot of the heads: q*pT (encoded by --pt-transform), q/p from the pooled graph, or q/p linear
+# in the bending angles of the edges
+PT_HEADS = ("ptq", "qop", "qop_linear")
+CANONICAL_FRAMES = ("none", "octant", "octant_mirror")
+# per-candidate uncertainty of q/p (q/p heads): none, or the likelihood of the q/p residual
+QOP_UNCERTAINTIES = ("none", "gaussian", "laplace")
+LOG_SIGMA_LIMIT = 5.0  # soft bound on log sigma, in units of the standardised q/p
+OCTANT = math.pi / 4.0
+QOP_MIN = 1e-5  # |q/p| floor [1/GeV] where q/p is turned into q*pT (p <= 100 TeV)
+# How each edge feature goes into the canonical frame (rotation about z, mirror z -> -z): kept,
+# sign flipped by the mirror, recomputed from the rotated positions, or replaced by the angle
+# behind the cosine, computed in float32 (the cosines are ~1: in bf16, 83% of the
+# cos_opening_angle values round to exactly 1).
+EDGE_FRAME_RULES = {
+    "deltaR_m": "keep", "distance_m": "keep", "same_sector": "keep", "same_chamber": "keep",
+    "meanR_deltaPhi_m": "keep", "deltaPositionZ_m": "mirror",
+    "deltaPositionX_m": "dpos_x", "deltaPositionY_m": "dpos_y",
+    "cos_opening_angle": "opening_angle", "min_abs_cos_dir_displacement": "chord_angle",
+}
+# edge features that change sign under the reflection phi -> -phi (--reflect-augment); the others
+# of EDGE_FRAME_RULES do not
+EDGE_REFLECT_ODD = ("meanR_deltaPhi_m", "deltaPositionY_m")
+
+
+def geometry_columns(x_feature_names) -> Tuple[List[int], List[int]]:
+    """Columns of the segment position and direction in x (the edge classifier's order if unnamed)."""
+    if not x_feature_names:
+        return [0, 1, 2], [3, 4, 5]
+    names = list(x_feature_names)
+    missing = [n for n in POSITION_FEATURES + DIRECTION_FEATURES if n not in names]
+    if missing:
+        raise ValueError(f"the derived inputs need the node features {missing}")
+    return [names.index(n) for n in POSITION_FEATURES], [names.index(n) for n in DIRECTION_FEATURES]
+
+
+def sector_column(x_feature_names) -> int:
+    """Column of bucket_sector in x, -1 without one."""
+    names = list(x_feature_names) if x_feature_names else list(LEGACY_X_FEATURE_NAMES)
+    return names.index(SECTOR_FEATURE) if SECTOR_FEATURE in names else -1
+
+
+def _signed_asinh(z: torch.Tensor) -> torch.Tensor:
+    # asinh written out (ONNX-exportable); odd, so antisymmetric features stay antisymmetric
+    az = torch.abs(z)
+    return torch.sign(z) * torch.log(az + torch.sqrt(az * az + 1.0))
+
+
+def _radial_unit(p: torch.Tensor) -> torch.Tensor:
+    rxy = torch.sqrt(p[:, 0] * p[:, 0] + p[:, 1] * p[:, 1]).clamp(min=1e-6)
+    return torch.stack([p[:, 0] / rxy, p[:, 1] / rxy], dim=1)
+
+
+def _rz(v: torch.Tensor, rhat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(z, r) components of v in the plane of z and the radial unit vector rhat: the toroid's bending plane."""
+    return v[:, 2], v[:, 0] * rhat[:, 0] + v[:, 1] * rhat[:, 1]
+
+
+def _turn(a: Tuple[torch.Tensor, torch.Tensor], b: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """
+    Signed angle from the (z, r) vector a to b, in (-pi, pi]: theta_rz(b) - theta_rz(a) with
+    theta_rz = atan2(r, z). Computed as atan2(cross, dot) and not as the difference of two
+    atan2: the bends are a few mrad on angles of order 1 rad, and the direct form keeps them
+    precise in float32 and identical in PyTorch and ONNX Runtime.
+    """
+    (az, ar), (bz, br) = a, b
+    return torch.atan2(az * br - ar * bz, az * bz + ar * br)
+
+
+def bending_angles(pos: torch.Tensor, direction: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+    """
+    Signed bending of every directed edge src -> dst in the toroid's bending plane (r-z: the field
+    is along phi), which carries the charge and 1/p. The edge classifier's features do not: the
+    opening angle and the direction-displacement cosine are blind to its sign.
+      dtheta_rz  theta_rz(dir_dst) - theta_rz(dir_src)   change of the segment direction
+      alpha_src  theta_rz(chord) - theta_rz(dir_src)      turn from the src segment to the chord
+      alpha_dst  theta_rz(dir_dst) - theta_rz(chord)      turn from the chord to the dst segment
+    with theta_rz(v) = atan2(v.r_hat, v_z). A segment uses its own radial direction r_hat; the
+    chord, oriented away from the IP, the radial direction of its midpoint. The reverse edge gets
+    the opposite values (alpha_src and alpha_dst swapped). [E, 3] in rad.
+    """
+    src, dst = edge_index[0], edge_index[1]
+    rz_dir = _rz(direction, _radial_unit(pos))
+    a_src = (rz_dir[0][src], rz_dir[1][src])
+    a_dst = (rz_dir[0][dst], rz_dir[1][dst])
+    p_src, p_dst = pos[src], pos[dst]
+    chord = p_dst - p_src
+    mid = 0.5 * (p_src + p_dst)
+    ones = torch.ones_like(chord[:, :1])
+    outward = torch.where((chord * mid).sum(dim=1, keepdim=True) >= 0, ones, -ones)
+    a_chord = _rz(chord * outward, _radial_unit(mid))
+    return torch.stack([_turn(a_src, a_dst), _turn(a_src, a_chord), _turn(a_chord, a_dst)], dim=1)
+
+
+def bending_edge_features(pos: torch.Tensor, direction: torch.Tensor, edge_index: torch.Tensor,
+                          scale: float) -> torch.Tensor:
+    """bending_angles as edge features: asinh(scale * angle), scale in 1/rad."""
+    return _signed_asinh(scale * bending_angles(pos, direction, edge_index))
+
+
+def _angle(a: torch.Tensor, b: torch.Tensor, line: bool = False) -> torch.Tensor:
+    """
+    Angle between the vectors a and b [K, 3] as atan2(|a x b|, a.b), precise for small angles (acos
+    of a cosine near 1 is not); line: to the line along b, in [0, pi/2].
+    """
+    cx = a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1]
+    cy = a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2]
+    cz = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    dot = (a * b).sum(dim=1)
+    if line:
+        dot = torch.abs(dot)
+    return torch.atan2(torch.sqrt(cx * cx + cy * cy + cz * cz), dot)
+
+
+def precise_edge_angles(pos: torch.Tensor, direction: torch.Tensor, edge_index: torch.Tensor):
+    """
+    The angles behind the edge classifier's two cosines, in float32:
+      opening      between the src and dst segment directions              (cos_opening_angle)
+      chord        largest angle of the two directions to the chord line   (min_abs_cos_dir_displacement)
+    """
+    src, dst = edge_index[0], edge_index[1]
+    d_src, d_dst = direction[src], direction[dst]
+    chord = pos[dst] - pos[src]
+    return _angle(d_src, d_dst), torch.maximum(_angle(d_src, chord, True), _angle(d_dst, chord, True))
+
+
+def first_node_mask(batch_index: torch.Tensor) -> torch.Tensor:
+    """
+    True for the first node of every graph. The nodes of a graph are contiguous and in seed order
+    (TrackGraphBuilder::appendCandidate in the reco and the dumper, the packed parts, collate_graphs),
+    so this is the seed's front segment, where the start parameters and the target are defined.
+    """
+    previous = torch.cat([batch_index[:1] - 1, batch_index[:-1]])
+    return batch_index != previous
+
+
+def front_values(values: torch.Tensor, batch_index: torch.Tensor, first: torch.Tensor,
+                 template_g: torch.Tensor) -> torch.Tensor:
+    """Values [N, K] of every graph's front node, [G, K] (zeros for a graph without nodes); template_g: zeros [G]."""
+    k = values.size(1)
+    index = batch_index[first].unsqueeze(1).expand(-1, k)
+    return template_g.unsqueeze(1).repeat(1, k).scatter_add(0, index, values[first])
+
+
+def octant_frame(front_pos: torch.Tensor, mirror: bool):
+    """
+    The canonical frame of every graph [G], from its front segment, after the symmetries of the
+    ATLAS toroid (8 coils; the A and C sides, with the charge flipped): rotation by psi = k pi/4,
+    the centre of the large sector 2k+1 of the front segment's octant k, then the mirror z -> -z
+    where it sits at z < 0 (s_z = -1; always +1 without mirror). The octants run from -pi/16 to
+    3pi/16 around psi: their edges sit in the sector gaps, not on the sector centres, where 21-27%
+    of the segment positions pile up (no phi measurement) and the octant would be decided by
+    rounding. Both symmetries hold in the data: the correlation of the r-z bending with the
+    charge is the same on both sides, so the mirror flips the charge. The third symmetry, the
+    reflection phi -> -phi, has its planes on the sector centres: it is a training augmentation
+    (--reflect-augment), not a fold. Returns (octant k, psi, s_z).
+    """
+    phi = torch.atan2(front_pos[:, 1], front_pos[:, 0])
+    octant = torch.floor((phi + 0.25 * OCTANT) / OCTANT)
+    psi = octant * OCTANT
+    one = torch.ones_like(phi)
+    s_z = torch.where(front_pos[:, 2] >= 0, one, -one) if mirror else one
+    return octant, psi, s_z
+
+
+def to_frame(v: torch.Tensor, cos_psi: torch.Tensor, sin_psi: torch.Tensor, s_z: torch.Tensor) -> torch.Tensor:
+    """Vectors v [K, 3] into the canonical frame (per row: rotation by -psi, then s_z on z)."""
+    x = cos_psi * v[:, 0] + sin_psi * v[:, 1]
+    y = cos_psi * v[:, 1] - sin_psi * v[:, 0]
+    return torch.stack([x, y, s_z * v[:, 2]], dim=1)
+
+
+def reflect_augment(x, edge_attr, y, edge_index, batch_index, *, prob: float, pos_cols, dir_cols,
+                    sector_col: int, odd_edge_cols):
+    """
+    Training augmentation: reflect a random fraction prob of the graphs in the plane phi = 0
+    (y -> -y), a symmetry of the toroid (its mirror planes run through the sector centres), with
+    the target phi -> -phi (q and eta unchanged). The sector index i (centred at (i - 1) pi/8)
+    goes to 2 - i mod 16, the phi-odd edge features change sign.
+    """
+    one = torch.ones(y.shape[0], device=y.device, dtype=x.dtype)
+    sign_g = torch.where(torch.rand(y.shape[0], device=y.device) < float(prob), -one, one)
+    sign = sign_g[batch_index]
+    x = x.clone()
+    x[:, int(pos_cols[1])] = x[:, int(pos_cols[1])] * sign
+    x[:, int(dir_cols[1])] = x[:, int(dir_cols[1])] * sign
+    if sector_col >= 0:
+        sector = x[:, sector_col]
+        x[:, sector_col] = torch.where(sign < 0, torch.remainder(17.0 - sector, 16.0) + 1.0, sector)
+    if odd_edge_cols:
+        edge_attr = edge_attr.clone()
+        edge_sign = sign[edge_index[0]].to(edge_attr.dtype)
+        for c in odd_edge_cols:
+            edge_attr[:, c] = edge_attr[:, c] * edge_sign
+    y = y.clone()
+    y[:, 2] = y[:, 2] * sign_g.to(y.dtype)
+    return x, edge_attr, y
+
+
 class TrackGraphRegressorGNN(nn.Module):
     def __init__(
         self,
@@ -1479,8 +1880,73 @@ class TrackGraphRegressorGNN(nn.Module):
         fourier_max_exp=6,
         graph_pool: str = "meanmax",
         phi_mode: str = "sincos",
+        bending_features: bool = False,
+        bending_scale: float = 100.0,
+        front_node: str = "none",
+        pos_cols=(0, 1, 2),
+        dir_cols=(3, 4, 5),
+        pt_head: str = "ptq",
+        canonical_frame: str = "none",
+        anchored_angles: bool = False,
+        anchor_eta_scale: float = 0.01,
+        anchor_phi_scale: float = 0.05,
+        sector_col: int = -1,
+        edge_feature_names=None,
+        qop_uncertainty: str = "none",
     ):
         super().__init__()
+        if front_node not in FRONT_NODE_MODES:
+            raise ValueError(f"front_node={front_node!r}, expected one of {FRONT_NODE_MODES}")
+        if pt_head not in PT_HEADS:
+            raise ValueError(f"pt_head={pt_head!r}, expected one of {PT_HEADS}")
+        if canonical_frame not in CANONICAL_FRAMES:
+            raise ValueError(f"canonical_frame={canonical_frame!r}, expected one of {CANONICAL_FRAMES}")
+        if qop_uncertainty not in QOP_UNCERTAINTIES:
+            raise ValueError(f"qop_uncertainty={qop_uncertainty!r}, expected one of {QOP_UNCERTAINTIES}")
+        if qop_uncertainty != "none" and pt_head == "ptq":
+            raise ValueError("qop_uncertainty needs a q/p head (pt_head qop or qop_linear)")
+        self.qop_uncertainty = str(qop_uncertainty)
+        xdim = int(xdim)
+        # derived inputs and heads (absent in older checkpoints: off, the q*pT head)
+        self.bending_features = bool(bending_features)
+        self.bending_scale = float(bending_scale)
+        self.front_flag = front_node in ("flag", "both")
+        self.front_readout = front_node in ("readout", "both")
+        self.pt_head = str(pt_head)
+        self.canonical_frame = str(canonical_frame)
+        self.canonical = self.canonical_frame != "none"
+        self.mirror = self.canonical_frame == "octant_mirror"
+        self.anchored_angles = bool(anchored_angles)
+        self.anchor_eta_scale = float(anchor_eta_scale)
+        self.anchor_phi_scale = float(anchor_phi_scale)
+        self.sector_col = int(sector_col) if self.canonical else -1
+        self.needs_geometry = (self.bending_features or self.pt_head == "qop_linear" or self.canonical
+                               or self.anchored_angles)
+        self.needs_first = self.front_flag or self.front_readout or self.canonical or self.anchored_angles
+        self.register_buffer("pos_cols", torch.as_tensor(list(pos_cols), dtype=torch.long), persistent=False)
+        self.register_buffer("dir_cols", torch.as_tensor(list(dir_cols), dtype=torch.long), persistent=False)
+        self.register_buffer("swap_alphas", torch.as_tensor([0, 2, 1], dtype=torch.long), persistent=False)
+        self.edge_frame_rules: List[str] = []
+        xdim_work = xdim
+        if self.canonical:
+            names = list(edge_feature_names) if edge_feature_names else list(LEGACY_EDGE_FEATURE_NAMES)
+            if len(names) != int(edim):
+                raise ValueError(f"{len(names)} edge feature names for edim={edim}")
+            unknown = [n for n in names if n not in EDGE_FRAME_RULES]
+            if unknown:
+                raise ValueError(f"canonical_frame: no frame rule for the edge features {unknown}")
+            self.edge_frame_rules = [EDGE_FRAME_RULES[n] for n in names]
+            # node input: the positions and directions of x replaced by the frame's, then the
+            # position relative to the front segment (3) and the sector relative to the octant (1;
+            # the raw sector stays, so detector exceptions such as the feet sectors are learnable)
+            cols = list(range(xdim))
+            for i, c in enumerate(pos_cols):
+                cols[int(c)] = xdim + i
+            for i, c in enumerate(dir_cols):
+                cols[int(c)] = xdim + 3 + i
+            self.register_buffer("frame_cols", torch.as_tensor(cols, dtype=torch.long), persistent=False)
+            xdim_work = xdim + 3 + (1 if self.sector_col >= 0 else 0)
+        edim = int(edim) + (len(BENDING_FEATURE_NAMES) if self.bending_features else 0)
         self.fourier = None
         self.layer_type = layer_type
         self.gat_heads = gat_heads
@@ -1492,10 +1958,12 @@ class TrackGraphRegressorGNN(nn.Module):
         self.phi_mode = phi_mode
 
         if use_fourier:
-            self.fourier = FourierEncoder(xdim, base=fourier_base, min_exp=fourier_min_exp, max_exp=fourier_max_exp)
-            xdim_in = xdim * 2 * (fourier_max_exp - fourier_min_exp + 1)
+            self.fourier = FourierEncoder(xdim_work, base=fourier_base, min_exp=fourier_min_exp, max_exp=fourier_max_exp)
+            xdim_in = xdim_work * 2 * (fourier_max_exp - fourier_min_exp + 1)
         else:
-            xdim_in = xdim
+            xdim_in = xdim_work
+        if self.front_flag:
+            xdim_in += 1
 
         self.node_enc = MLP(xdim_in, hdim, hidden_dim=hdim, n_layers=2, dropout=dropout)
         self._gat_layer = False
@@ -1543,10 +2011,27 @@ class TrackGraphRegressorGNN(nn.Module):
             raise ValueError(f"Unknown layer_type={layer_type}")
 
         pooled_dim = hdim if graph_pool in ("mean", "max") else 2 * hdim
+        if self.front_readout:
+            pooled_dim += hdim
         self.head_pt = MLP(pooled_dim, 1, hidden_dim=hdim, n_layers=2, dropout=dropout)
         self.head_eta = MLP(pooled_dim, 1, hidden_dim=hdim, n_layers=2, dropout=dropout)
-        phi_out_dim = 2 if phi_mode == "sincos" else 1
+        # anchored angles: one residual on the front segment's phi, whatever the phi loss
+        phi_out_dim = 1 if (self.anchored_angles or phi_mode != "sincos") else 2
         self.head_phi = MLP(pooled_dim, phi_out_dim, hidden_dim=hdim, n_layers=2, dropout=dropout)
+        if self.anchored_angles:
+            # the residuals start at 0: training starts from the front segment's eta and phi
+            for head in (self.head_eta, self.head_phi):
+                nn.init.zeros_(head.net[-1].weight)
+                nn.init.zeros_(head.net[-1].bias)
+        if self.qop_uncertainty != "none":
+            # log sigma of q/p per candidate, in units of the standardised q/p (separate head: the
+            # checkpoints without it keep their weights)
+            self.head_sigma = MLP(pooled_dim, 1, hidden_dim=hdim, n_layers=2, dropout=dropout)
+        if self.pt_head == "qop_linear":
+            # q/p = mean over the edges of (coefficients . bending angles) + a graph term: the form of a
+            # linearised track fit, with coefficients (field integral, lever arm) from the embeddings
+            self.edge_coef = MLP(2 * hdim + edim, len(BENDING_FEATURE_NAMES), hidden_dim=hdim, n_layers=2,
+                                 dropout=dropout)
 
     def _pool_graph(self, h: torch.Tensor, batch_index: torch.Tensor, num_graphs: int) -> torch.Tensor:
         """Pool node embeddings independently for each graph in the mini-batch."""
@@ -1578,11 +2063,160 @@ class TrackGraphRegressorGNN(nn.Module):
             return torch.cat([h_mean, h_max], dim=1)
         raise ValueError(f"Unsupported graph_pool={self.graph_pool}")
 
-    def forward(self, x, edge_index, edge_attr, batch_index, num_graphs: int, edge_dropout_p: float = 0.0):
-        if self.fourier is not None:
-            x = self.fourier(x)
+    def prepare_inputs(self, x, edge_index, edge_attr, batch_index, template_g):
+        """
+        What the layers and heads take from the model inputs, as a dict: the node input "x"
+        (canonical frame, Fourier encoding, front-node flag), the edge input "edge_attr" (canonical
+        frame, bending features), the front-node mask "first", and per graph the frame and the
+        anchors. template_g: float32 zeros [G]. The geometry stays in float32 under autocast.
+        """
+        first = first_node_mask(batch_index) if self.needs_first else None
+        ctx = {"first": first}
+        x_work = x
+        pos = direction = front_pos = s_z_edge = None
+        if self.needs_geometry:
+            pos = x.index_select(1, self.pos_cols).float()
+            direction = x.index_select(1, self.dir_cols).float()
+        if self.canonical:
+            # Angles and distances do not change with the rotation and only change sign with the
+            # mirror: they come from the original coordinates (rotating a 10 m position costs ~1 um
+            # of rounding, ~1e-4 rad on the chord of two segments 1 cm apart). The frame's
+            # coordinates only feed the node input; differences are taken before rotating.
+            front_pos = front_values(pos, batch_index, first, template_g)
+            octant, psi, s_z = octant_frame(front_pos, self.mirror)
+            cos_psi, sin_psi = torch.cos(psi), torch.sin(psi)
+            per_node = (cos_psi[batch_index], sin_psi[batch_index], s_z[batch_index])
+            extra = [to_frame(pos - front_pos[batch_index], *per_node)]
+            if self.sector_col >= 0:
+                # sector i is centred at (i - 1) pi/8: offset from the octant's large sector 2k + 1,
+                # in -8..7 (even: large sector, odd: small)
+                sector = x[:, self.sector_col].float()
+                offset = torch.remainder(sector - 2.0 * octant[batch_index] + 7.0, 16.0) - 8.0
+                extra.append(offset.unsqueeze(1))
+            framed = torch.cat([x.float(), to_frame(pos, *per_node), to_frame(direction, *per_node)], dim=1)
+            x_work = torch.cat([framed.index_select(1, self.frame_cols)] + extra, dim=1)
+            graph_e = batch_index[edge_index[0]]
+            s_z_edge = s_z[graph_e]
+            edge_attr = self._edge_attr_in_frame(edge_attr, edge_index, pos, direction,
+                                                 (cos_psi[graph_e], sin_psi[graph_e], s_z_edge))
+            ctx.update(mirror_sign=s_z, phi_rot=psi)
+        if self.bending_features or self.pt_head == "qop_linear":
+            angles = bending_angles(pos, direction, edge_index)
+            if s_z_edge is not None:
+                angles = angles * s_z_edge.unsqueeze(1)  # the mirror z -> -z flips every r-z turn
+            if self.bending_features:
+                edge_attr = torch.cat([edge_attr, _signed_asinh(self.bending_scale * angles).to(edge_attr.dtype)],
+                                      dim=1)
+            if self.pt_head == "qop_linear":
+                ctx["beta"], ctx["outward"] = self._oriented_bending(angles, pos, edge_index)
+        if self.anchored_angles:
+            # eta of the front segment's direction, phi of its position (in the graph's frame)
+            front_dir = front_values(direction, batch_index, first, template_g)
+            if front_pos is None:
+                front_pos = front_values(pos, batch_index, first, template_g)
+            rxy = torch.sqrt(front_dir[:, 0] * front_dir[:, 0] + front_dir[:, 1] * front_dir[:, 1]).clamp(min=1e-9)
+            eta_anchor = _signed_asinh(front_dir[:, 2] / rxy)
+            phi_anchor = torch.atan2(front_pos[:, 1], front_pos[:, 0])
+            if self.canonical:
+                eta_anchor = ctx["mirror_sign"] * eta_anchor
+                phi_anchor = phi_anchor - ctx["phi_rot"]   # in [-pi/16, 3pi/16)
+            ctx["eta_anchor"], ctx["phi_anchor"] = eta_anchor, phi_anchor
+        x_in = self.fourier(x_work) if self.fourier is not None else x_work
+        if self.front_flag:
+            x_in = torch.cat([x_in, first.to(x_in.dtype).unsqueeze(1)], dim=1)
+        ctx["x"] = x_in
+        ctx["edge_attr"] = edge_attr
+        return ctx
 
-        h = self.node_enc(x)
+    def _edge_attr_in_frame(self, edge_attr, edge_index, pos, direction, frame_e):
+        """The edge features in the canonical frame (EDGE_FRAME_RULES); frame_e: (cos psi, sin psi, s_z) per edge."""
+        src, dst = edge_index[0], edge_index[1]
+        dpos = to_frame(pos[dst] - pos[src], *frame_e)
+        opening, chord = precise_edge_angles(pos, direction, edge_index)
+        columns = []
+        for j, rule in enumerate(self.edge_frame_rules):
+            column = edge_attr[:, j]
+            if rule == "mirror":
+                column = column * frame_e[2]
+            elif rule == "dpos_x":
+                column = dpos[:, 0]
+            elif rule == "dpos_y":
+                column = dpos[:, 1]
+            elif rule == "opening_angle":
+                column = _signed_asinh(self.bending_scale * opening)
+            elif rule == "chord_angle":
+                column = _signed_asinh(self.bending_scale * chord)
+            columns.append(column.to(edge_attr.dtype))
+        return torch.stack(columns, dim=1)
+
+    def _oriented_bending(self, angles, pos, edge_index):
+        """
+        The bending angles of every edge seen from its inner segment (closer to the IP), so that the
+        two directed edges of a pair give the same values, times bending_scale; and that mask.
+        """
+        src, dst = edge_index[0], edge_index[1]
+        dist2 = (pos * pos).sum(dim=1)
+        outward = dist2[dst] >= dist2[src]
+        one = torch.ones_like(angles[:, 0])
+        oriented = torch.where(outward, one, -one).unsqueeze(1) * angles
+        oriented = torch.where(outward.unsqueeze(1), oriented, oriented.index_select(1, self.swap_alphas))
+        return self.bending_scale * oriented, outward
+
+    def encode_nodes(self, x_in):
+        if self.canonical and torch.is_autocast_enabled(x_in.device.type):
+            # float32 stem: the frame's positions keep sub-mm precision into the first layer (bf16
+            # would round them by 5-23 mm, the size of a 10-100 GeV sagitta). Only entered under
+            # autocast (training): the ONNX tracer does not need it.
+            with torch.autocast(device_type=x_in.device.type, enabled=False):
+                return self.node_enc(x_in.float())
+        return self.node_enc(x_in)
+
+    @staticmethod
+    def front_embedding(h, batch_index, first, template):
+        """Embedding of every graph's front node, [G, H] (zeros for a graph without nodes); template: zeros [G, H]."""
+        idx = batch_index[first].unsqueeze(1).expand(-1, h.size(1))
+        return template.scatter_add(0, idx, h[first])
+
+    def heads(self, h, g, ctx, edge_index, batch_index, template_g):
+        """
+        Output heads, as a dict for physical_outputs: the pt slot, standardised, in the graph's frame,
+        as "pt" (q*pT head) or "qop" (q/p heads); "eta" and "phi_raw", or with anchored angles
+        "eta_frame" and "phi_frame" in the graph's frame; with the canonical frame, the frame per graph.
+        """
+        slot0 = self.head_pt(g).squeeze(-1)
+        if self.pt_head == "qop_linear":
+            src, dst = edge_index[0], edge_index[1]
+            outward = ctx["outward"].unsqueeze(1)
+            h_inner = torch.where(outward, h[src], h[dst])
+            h_outer = torch.where(outward, h[dst], h[src])
+            coef = self.edge_coef(torch.cat([h_inner, h_outer, ctx["edge_attr"]], dim=1))
+            term = (coef.float() * ctx["beta"]).sum(dim=1)
+            graph = batch_index[src]
+            total = template_g.scatter_add(0, graph, term)
+            count = template_g.scatter_add(0, graph, torch.ones_like(term))
+            slot0 = slot0.float() + total / count.clamp(min=1.0)
+        out = {("pt" if self.pt_head == "ptq" else "qop"): slot0}
+        if self.qop_uncertainty != "none":
+            raw = self.head_sigma(g).squeeze(-1).float()
+            out["qop_log_sigma"] = LOG_SIGMA_LIMIT * torch.tanh(raw / LOG_SIGMA_LIMIT)
+        eta = self.head_eta(g).squeeze(-1)
+        phi_raw = self.head_phi(g)
+        if self.anchored_angles:
+            out["eta_frame"] = ctx["eta_anchor"] + self.anchor_eta_scale * eta.float()
+            out["phi_frame"] = ctx["phi_anchor"] + self.anchor_phi_scale * phi_raw[:, 0].float()
+        else:
+            out["eta"] = eta
+            out["phi_raw"] = phi_raw
+        if self.canonical:
+            for key in ("mirror_sign", "phi_rot"):
+                out[key] = ctx[key]
+        return out
+
+    def forward(self, x, edge_index, edge_attr, batch_index, num_graphs: int, edge_dropout_p: float = 0.0):
+        template_g = x.new_zeros(int(num_graphs), dtype=torch.float32)
+        ctx = self.prepare_inputs(x, edge_index, edge_attr, batch_index, template_g)
+        h = self.encode_nodes(ctx["x"])
+        edge_attr = ctx["edge_attr"]
         for layer in self.layers:
             if self._gat_layer:
                 h = layer(
@@ -1596,14 +2230,11 @@ class TrackGraphRegressorGNN(nn.Module):
                 h = layer(h, edge_index)
 
         g = self._pool_graph(h, batch_index=batch_index, num_graphs=int(num_graphs))
-        pt = self.head_pt(g).squeeze(-1)
-        eta = self.head_eta(g).squeeze(-1)
-        phi_raw = self.head_phi(g)
-        return {
-            "pt": pt,
-            "eta": eta,
-            "phi_raw": phi_raw,
-        }
+        if self.front_readout:
+            batch_long = batch_index.to(device=h.device, dtype=torch.long)
+            g = torch.cat([g, self.front_embedding(h, batch_long, ctx["first"],
+                                                   h.new_zeros((int(num_graphs), h.size(1))))], dim=1)
+        return self.heads(h, g, ctx, edge_index, batch_index, template_g)
 
 
 # ----------------------------
@@ -1638,8 +2269,31 @@ def decode_pt_target(encoded_pt: torch.Tensor, mode: str = "linear", asinh_scale
         return encoded_pt
     if mode == "asinh":
         scale = max(float(asinh_scale), 1e-6)
-        return scale * torch.sinh(encoded_pt)
+        return scale * _sinh(encoded_pt)
     raise ValueError(f"Unsupported pt_transform={mode}")
+
+
+def _sinh(z: torch.Tensor) -> torch.Tensor:
+    """sinh written out (the ONNX exporter has no aten::sinh), with its series where exp cancels."""
+    z2 = z * z
+    series = z * (1.0 + z2 / 6.0 * (1.0 + z2 / 20.0))
+    return torch.where(torch.abs(z) < 0.05, series, 0.5 * (torch.exp(z) - torch.exp(-z)))
+
+
+def _cosh(z: torch.Tensor) -> torch.Tensor:
+    """cosh written out (the ONNX exporter has no aten::cosh)."""
+    return 0.5 * (torch.exp(z) + torch.exp(-z))
+
+
+def pt_slot_target(y: torch.Tensor, pt_head: str = "ptq", pt_transform: str = "linear",
+                   pt_asinh_scale: float = 10.0) -> torch.Tensor:
+    """
+    What the pt slot regresses, from y = (q*pT, eta, phi) [B, 3]: the encoded q*pT for the q*pT
+    head; for the q/p heads q/p = 1/(q*pT cosh eta) [1/GeV], what Athena takes from the regressor.
+    """
+    if pt_head == "ptq":
+        return encode_pt_target(y[:, 0], mode=pt_transform, asinh_scale=pt_asinh_scale)
+    return 1.0 / (y[:, 0] * torch.cosh(y[:, 1]))
 
 
 @torch.no_grad()
@@ -1651,6 +2305,7 @@ def estimate_target_transform(
     eps: float = 1e-6,
     pt_transform: str = "linear",
     pt_asinh_scale: float = 10.0,
+    pt_head: str = "ptq",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     mode = str(mode).lower()
     eps = float(eps)
@@ -1674,9 +2329,9 @@ def estimate_target_transform(
         local_ds = train_ds
 
     def get_y2(batch):
-        y = batch["y_track"].view(3)
-        pt_encoded = encode_pt_target(y[0], mode=pt_transform, asinh_scale=pt_asinh_scale)
-        return torch.stack([pt_encoded, y[1]], dim=0)  # pt-like + eta; phi handled separately
+        y = batch["y_track"].view(1, 3)
+        slot0 = pt_slot_target(y, pt_head, pt_transform, pt_asinh_scale)[0]
+        return torch.stack([slot0, y[0, 1]], dim=0)  # pt slot + eta; phi handled separately
 
     if mode == "standard":
         loader = _make_stats_loader(local_ds, num_workers=0)
@@ -1923,6 +2578,17 @@ def compute_metric_components(
     phi_denom = (pred_metric[:, 2].abs() + target_metric[:, 2].abs()).clamp(min=1e-6)
     phi_smape = 200.0 * abs_err[:, 2] / phi_denom
 
+    # q/p as Athena computes it from the prediction: q / (|q*pT| cosh eta) -- what replaces the
+    # seeder's start q/p. Its MAPE below the low-pT threshold, every graph's error capped at 100%
+    # (a q*pT prediction near 0 would otherwise dominate, as q/p near 0 dominates the pT MAPE),
+    # and the charge flips.
+    pred64, true64 = pred_metric.to(torch.float64), target_metric.to(torch.float64)
+    ptq_pred = torch.where(pred64[:, 0] >= 0, pred64[:, 0].clamp(min=1e-6), pred64[:, 0].clamp(max=-1e-6))
+    qop_pred = 1.0 / (ptq_pred * torch.cosh(pred64[:, 1].clamp(-20.0, 20.0)))
+    qop_true = 1.0 / (true64[:, 0] * torch.cosh(true64[:, 1]))
+    qop_mape = 100.0 * ((qop_pred - qop_true).abs() / qop_true.abs()).clamp(max=1.0)
+    q_flip = (torch.sign(pred64[:, 0]) != torch.sign(true64[:, 0])).to(torch.float64)
+
     return {
         "abs_err": abs_err.to(torch.float64).sum(dim=0),
         "sq_err": sq_err.to(torch.float64).sum(dim=0),
@@ -1930,12 +2596,14 @@ def compute_metric_components(
         "pt_low_mape_sum": (pt_mape.to(torch.float64) * low_pt_mask).sum(),
         "low_pt_count": low_pt_mask.sum(),
         "phi_smape": phi_smape.to(torch.float64).sum(),
+        "qop_low_mape_sum": (qop_mape * low_pt_mask).sum(),
+        "q_flip": q_flip.sum(),
         "graph_count": torch.tensor(float(target_metric.shape[0]), device=target_metric.device, dtype=torch.float64),
     }
 
 
-def build_train_targets(
-    y: torch.Tensor,
+def physical_outputs(
+    pred_dict: Dict[str, torch.Tensor],
     target_center_2: torch.Tensor,
     target_scale_2: torch.Tensor,
     phi_mode: str,
@@ -1943,20 +2611,55 @@ def build_train_targets(
     pt_transform: str = "linear",
     pt_asinh_scale: float = 10.0,
 ) -> Dict[str, torch.Tensor]:
-    if y.ndim != 2 or y.shape[1] != 3:
-        raise ValueError(f"y must have shape [B,3], got {tuple(y.shape)}")
-    pt_encoded = encode_pt_target(y[:, 0], mode=pt_transform, asinh_scale=pt_asinh_scale)
-    out = {
-        "pt": (pt_encoded - target_center_2[0]) / target_scale_2[0],
-        "eta": (y[:, 1] - target_center_2[1]) / target_scale_2[1],
-    }
-    phi = y[:, 2]
-    if phi_mode == "sincos":
-        out["phi_target"] = torch.stack([torch.sin(phi), torch.cos(phi)], dim=-1)
-    elif phi_mode == "scalar":
-        out["phi_target"] = phi
+    """
+    The heads' outputs (TrackGraphRegressorGNN.heads) in physical space, taken back from the
+    graph's canonical frame when there is one. Shared by the loss, the metrics and the ONNX export
+    (only ops the exporter knows):
+      slot0    the pt slot: encoded q*pT ("pt" head) or q/p [1/GeV] ("qop" heads)
+      qop      q/p (q/p heads only)
+      ptq      q*pT [GeV]; from q/p as 1/(q/p cosh eta), so that Athena's p = |q*pT| cosh(eta) is
+               exactly 1/|q/p|, whatever the eta error
+      eta, phi (phi in (-pi, pi] with the frame or the anchors), phi_vec (sin phi, cos phi)
+      qop_sigma  per-candidate sigma of q/p [1/GeV] (with an uncertainty head)
+    """
+    mirror = pred_dict.get("mirror_sign")
+    rot = pred_dict.get("phi_rot")
+    qop_head = "qop" in pred_dict
+    slot0 = pred_dict["qop" if qop_head else "pt"] * target_scale_2[0] + target_center_2[0]
+    if "eta_frame" in pred_dict:
+        eta = pred_dict["eta_frame"]
     else:
-        raise ValueError(f"Unsupported phi_mode={phi_mode}")
+        eta = pred_dict["eta"] * target_scale_2[1] + target_center_2[1]
+    if mirror is not None:
+        # the z mirror flips eta and the charge (the toroid field is the same on both sides)
+        slot0 = mirror * slot0
+        eta = mirror * eta
+    out = {"slot0": slot0, "eta": eta}
+    if qop_head:
+        qop = torch.where(slot0 >= 0, slot0.clamp(min=QOP_MIN), slot0.clamp(max=-QOP_MIN))
+        out["qop"] = slot0
+        if "qop_log_sigma" in pred_dict:
+            # sigma of q/p [1/GeV] (the mirror does not change it)
+            out["qop_sigma"] = torch.exp(pred_dict["qop_log_sigma"]) * target_scale_2[0]
+        out["ptq"] = 1.0 / (qop * _cosh(eta))
+    else:
+        out["ptq"] = decode_pt_target(slot0, mode=pt_transform, asinh_scale=pt_asinh_scale)
+    if "phi_frame" in pred_dict or phi_mode != "sincos":
+        phi = pred_dict["phi_frame"] if "phi_frame" in pred_dict else pred_dict["phi_raw"][..., 0]
+        if rot is not None:
+            phi = rot + phi
+        if rot is not None or "phi_frame" in pred_dict:
+            phi = wrapped_angle_diff(phi, torch.zeros_like(phi))
+        out["phi"] = phi
+        out["phi_vec"] = torch.stack([torch.sin(phi), torch.cos(phi)], dim=-1)
+    else:
+        raw = pred_dict["phi_raw"]  # (sin, cos)
+        if rot is not None:
+            s, c = raw[..., 0], raw[..., 1]
+            cos_rot, sin_rot = torch.cos(rot), torch.sin(rot)
+            raw = torch.stack([s * cos_rot + c * sin_rot, c * cos_rot - s * sin_rot], dim=-1)
+        out["phi"] = angle_from_sincos(raw)
+        out["phi_vec"] = F.normalize(raw, dim=-1)
     return out
 
 
@@ -1969,14 +2672,15 @@ def decode_prediction_to_metric(
     pt_transform: str = "linear",
     pt_asinh_scale: float = 10.0,
 ) -> torch.Tensor:
-    pt_encoded = pred_dict["pt"] * target_scale_2[0] + target_center_2[0]
-    pt = decode_pt_target(pt_encoded, mode=pt_transform, asinh_scale=pt_asinh_scale)
-    eta = pred_dict["eta"] * target_scale_2[1] + target_center_2[1]
-    if phi_mode == "sincos":
-        phi = angle_from_sincos(pred_dict["phi_raw"])
-    else:
-        phi = pred_dict["phi_raw"].squeeze(-1)
-    return torch.stack([pt, eta, phi], dim=-1)
+    """(q*pT [GeV], eta, phi) per graph, [G, 3]."""
+    out = physical_outputs(pred_dict, target_center_2, target_scale_2, phi_mode,
+                           pt_transform=pt_transform, pt_asinh_scale=pt_asinh_scale)
+    return torch.stack([out["ptq"], out["eta"], out["phi"]], dim=-1)
+
+
+def decode_qop_sigma(pred_dict: Dict[str, torch.Tensor], target_scale_2: torch.Tensor) -> torch.Tensor:
+    """Per-candidate sigma of q/p [1/GeV], [G] (models with an uncertainty head)."""
+    return torch.exp(pred_dict["qop_log_sigma"]) * target_scale_2[0]
 
 
 def compute_total_loss(
@@ -1996,24 +2700,46 @@ def compute_total_loss(
     low_pt_loss_weight: float = 2.0,
     low_pt_relative_loss_weight: float = 0.25,
     pt_relative_floor: float = 5.0,
+    qop_uncertainty: str = "none",
+    nll_beta: float = 0.0,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-    t = build_train_targets(
-        y, target_center_2, target_scale_2, phi_mode,
-        pt_transform=pt_transform, pt_asinh_scale=pt_asinh_scale,
-    )
+    if y.ndim != 2 or y.shape[1] != 3:
+        raise ValueError(f"y must have shape [B,3], got {tuple(y.shape)}")
+    out = physical_outputs(pred_dict, target_center_2, target_scale_2, phi_mode,
+                           pt_transform=pt_transform, pt_asinh_scale=pt_asinh_scale)
+    qop_head = "qop" in pred_dict
+    slot0_true = pt_slot_target(y, "qop" if qop_head else "ptq", pt_transform, pt_asinh_scale)
 
-    # Keep the existing loss definition, now evaluated per graph before reducing the batch.
-    pt_base_per_graph = component_regression_loss(
-        pred_dict["pt"] - t["pt"], loss_type=loss_type
-    )
+    # Per graph before reducing the batch: the standardised pt slot (encoded q*pT or q/p) ...
+    residual = (out["slot0"] - slot0_true) / target_scale_2[0]
+    extra = {}
+    if "qop_log_sigma" in pred_dict:
+        # ... with an uncertainty head, the negative log-likelihood of the residual with the
+        # candidate's sigma (both in standardised q/p; sigma is the standard deviation for both
+        # shapes), weighted by sigma^(2 beta) without gradient (beta-NLL: beta = 0 is the plain NLL,
+        # which tends to give up on the hard candidates; beta = 1 weights them like a squared error)
+        log_sigma = pred_dict["qop_log_sigma"]
+        if qop_uncertainty == "gaussian":
+            nll = 0.5 * residual * residual * torch.exp(-2.0 * log_sigma) + log_sigma
+        elif qop_uncertainty == "laplace":
+            nll = math.sqrt(2.0) * residual.abs() * torch.exp(-log_sigma) + log_sigma
+        else:
+            raise ValueError(f"the model has an uncertainty head but qop_uncertainty={qop_uncertainty!r}")
+        pt_base_per_graph = nll * torch.exp(2.0 * float(nll_beta) * log_sigma).detach()
+        extra["qop_cover68"] = (residual.abs() < torch.exp(log_sigma)).to(residual.dtype).mean().detach()
+    else:
+        pt_base_per_graph = component_regression_loss(residual, loss_type=loss_type)
     physical_pt = y[:, 0].abs()
     low_pt = (physical_pt < float(low_pt_threshold)).to(dtype=pt_base_per_graph.dtype)
     region_weight = 1.0 + (float(low_pt_loss_weight) - 1.0) * low_pt
 
-    pred_pt_encoded = pred_dict["pt"] * target_scale_2[0] + target_center_2[0]
-    pred_pt_metric = decode_pt_target(pred_pt_encoded, mode=pt_transform, asinh_scale=pt_asinh_scale)
-    rel_denom = physical_pt.clamp(min=max(float(pt_relative_floor), 1e-6))
-    pt_rel_diff = (pred_pt_metric - y[:, 0]) / rel_denom
+    # ... plus, below the low-pT threshold, the relative error: of q*pT (floored), or of q/p
+    # (minus the relative error of p, to first order)
+    if qop_head:
+        pt_rel_diff = (out["qop"] - slot0_true) / slot0_true.abs().clamp(min=1e-6)
+    else:
+        rel_denom = physical_pt.clamp(min=max(float(pt_relative_floor), 1e-6))
+        pt_rel_diff = (out["ptq"] - y[:, 0]) / rel_denom
     pt_relative_per_graph = component_regression_loss(pt_rel_diff, loss_type=loss_type)
     pt_per_graph = (
         region_weight * pt_base_per_graph
@@ -2023,20 +2749,20 @@ def compute_total_loss(
     pt_base_loss = pt_base_per_graph.mean()
     pt_relative_loss = pt_relative_per_graph.mean()
 
-    eta_per_graph = component_regression_loss(pred_dict["eta"] - t["eta"], loss_type=loss_type)
+    eta_per_graph = component_regression_loss((out["eta"] - y[:, 1]) / target_scale_2[1], loss_type=loss_type)
     eta_loss = eta_per_graph.mean()
 
     if phi_mode == "sincos":
-        phi_pred = F.normalize(pred_dict["phi_raw"], dim=-1)
-        phi_loss_vec = component_regression_loss(phi_pred - t["phi_target"], loss_type=loss_type)
+        phi_target = torch.stack([torch.sin(y[:, 2]), torch.cos(y[:, 2])], dim=-1)
+        phi_loss_vec = component_regression_loss(out["phi_vec"] - phi_target, loss_type=loss_type)
         phi_per_graph = float(phi_vec_weight) * phi_loss_vec.mean(dim=-1)
         phi_loss = phi_per_graph.mean()
-    else:
-        diff_phi = wrapped_angle_diff(
-            pred_dict["phi_raw"].squeeze(-1), t["phi_target"], period=phi_period
-        )
+    elif phi_mode == "scalar":
+        diff_phi = wrapped_angle_diff(out["phi"], y[:, 2], period=phi_period)
         phi_per_graph = component_regression_loss(diff_phi, loss_type=loss_type)
         phi_loss = phi_per_graph.mean()
+    else:
+        raise ValueError(f"Unsupported phi_mode={phi_mode}")
 
     total = target_weights[0] * pt_loss + target_weights[1] * eta_loss + target_weights[2] * phi_loss
     pieces = {
@@ -2046,6 +2772,7 @@ def compute_total_loss(
         "low_pt": low_pt.mean().detach(),
         "loss_eta": eta_loss.detach(),
         "loss_phi": phi_loss.detach(),
+        **extra,
     }
     return total, pieces
 
@@ -2112,6 +2839,99 @@ def fail_fast_bad_batch(batch: Dict[str, Any], exc: Exception, where: str) -> No
 
 
 # ----------------------------
+# Automatic batch size, sparse validation
+# ----------------------------
+
+def should_validate(epoch: int, epochs: int, val_every: int, val_every_last: int) -> bool:
+    """Validate at multiples of val_every, in the last val_every_last epochs, and at the final epoch."""
+    return (epoch % max(1, int(val_every)) == 0
+            or epoch > int(epochs) - int(val_every_last)
+            or epoch >= int(epochs))
+
+
+def _probe_step(model, batch, device, args, use_amp, amp_dtype):
+    """One forward/backward of a collated batch (all heads), for the batch-size probe."""
+    x = batch["x"].to(device, non_blocking=True)
+    edge_index = batch["edge_index"].to(device, non_blocking=True)
+    edge_attr = batch["edge_attr"].to(device, non_blocking=True)
+    batch_index = batch["batch_index"].to(device, non_blocking=True)
+    with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+        out = model(x, edge_index, edge_attr, batch_index, int(batch["y_track"].shape[0]),
+                    edge_dropout_p=args.edge_dropout)
+    loss = sum(v.float().sum() for v in out.values() if torch.is_tensor(v) and v.requires_grad)
+    loss.backward()
+    model.zero_grad(set_to_none=True)
+
+
+def choose_auto_batch_size(model, train_ds, device, args, use_amp, amp_dtype) -> Tuple[int, str]:
+    """
+    Fastest batch size (graphs per GPU step) among --auto-batch-candidates whose worst-case batch
+    (the B largest graphs of a random pool) stays under --auto-batch-mem-frac of the GPU memory.
+    Sizes within --auto-batch-tolerance of the best throughput count as equal and the smallest
+    wins (more optimizer steps, less learning-rate extrapolation). Same rule as
+    train_SegmentClassifier.py; the track graphs are tiny, so the GPU step time decides, not memory.
+    """
+    cands = sorted(set(int(c) for c in args.auto_batch_candidates))
+    # at least --auto-batch-min-steps optimizer steps per epoch: the track graphs are so small that
+    # the fastest batch can leave a short (tuning) training set with a handful of steps
+    world = max(1, ddp_world_size())
+    allowed = [B for B in cands if len(train_ds) / (B * world) >= float(args.auto_batch_min_steps)] or cands[:1]
+    dropped = [B for B in cands if B not in allowed]
+    cands = allowed
+    if device.type != "cuda":
+        return cands[0], "no CUDA device: smallest candidate"
+    rng = np.random.default_rng(12345)
+    n_pool = min(int(args.auto_batch_pool), len(train_ds))
+    pool = [train_ds[int(i)] for i in rng.choice(len(train_ds), size=n_pool, replace=False)]
+    by_size = sorted(range(n_pool), key=lambda i: -int(pool[i]["x"].shape[0]))
+    total = torch.cuda.get_device_properties(device).total_memory
+    budget = float(args.auto_batch_mem_frac) * total
+    was_training = model.training
+    model.train()
+    results = []
+    for B in cands:
+        if B > n_pool:
+            break
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            _probe_step(model, collate_graphs([pool[i] for i in by_size[:B]]), device, args, use_amp, amp_dtype)
+            torch.cuda.synchronize(device)
+            peak = torch.cuda.max_memory_allocated(device)
+            batches = [collate_graphs([pool[int(i)] for i in rng.choice(n_pool, size=B, replace=False)])
+                       for _ in range(7)]
+            for b in batches[:2]:  # warm-up (kernel selection, allocator)
+                _probe_step(model, b, device, args, use_amp, amp_dtype)
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            for b in batches[2:]:
+                _probe_step(model, b, device, args, use_amp, amp_dtype)
+            torch.cuda.synchronize(device)
+            gps = 5 * B / max(time.perf_counter() - t0, 1e-9)
+        except torch.cuda.OutOfMemoryError:
+            model.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            results.append((B, float("inf"), 0.0))
+            break
+        results.append((B, peak, gps))
+        if peak > budget:
+            break
+    model.train(was_training)
+    model.zero_grad(set_to_none=True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    fits = [(B, peak, gps) for B, peak, gps in results if peak <= budget]
+    table = " ".join(f"{B}:{gps:.0f}graphs/s,{peak / 2**30:.2f}GB" if np.isfinite(peak) else f"{B}:OOM"
+                     for B, peak, gps in results)
+    if not fits:
+        return cands[0], f"nothing fits {args.auto_batch_mem_frac:.0%} of {total / 2**30:.1f} GB ({table})"
+    best = max(gps for _, _, gps in fits)
+    chosen = min(B for B, _, gps in fits if gps >= (1.0 - float(args.auto_batch_tolerance)) * best)
+    note = f" | not tried (< {args.auto_batch_min_steps} steps/epoch): {dropped}" if dropped else ""
+    return chosen, f"{table} | budget {budget / 2**30:.1f} GB{note}"
+
+
+# ----------------------------
 # Main
 # ----------------------------
 
@@ -2126,6 +2946,15 @@ def main():
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--max-train-graphs", type=int, default=-1)
+    ap.add_argument("--max-val-graphs", type=int, default=-1,
+                    help="Validate on a fixed random subset of this many val graphs (-1 = all). The subset "
+                         "depends on --val-subset-seed only, so every run sees the same graphs.")
+    ap.add_argument("--val-subset-seed", type=int, default=12345)
+    ap.add_argument("--val-every", type=int, default=1,
+                    help="Validate every N epochs (always in the last --val-every-last epochs and at the "
+                         "final epoch). Early-stop patience still counts epochs.")
+    ap.add_argument("--val-every-last", type=int, default=0,
+                    help="Validate every epoch in the last K epochs.")
 
     ap.add_argument("--layer-type", default="mpnn", choices=["mpnn", "edge_residual", "sage_residual", "gat_residual"])
     ap.add_argument("--gat-heads", type=int, default=4)
@@ -2195,7 +3024,26 @@ def main():
         ),
     )
 
-    ap.add_argument("--batch-size", type=int, default=16, help="Number of independent graphs per GPU per optimizer step.")
+    ap.add_argument("--batch-size", default="16",
+                    help="Graphs per GPU per optimizer step, or 'auto': probe --auto-batch-candidates on the "
+                         "GPU and take the fastest that fits --auto-batch-mem-frac")
+    ap.add_argument("--auto-batch-candidates", type=int, nargs="+", default=[128, 256, 512, 1024, 2048])
+    ap.add_argument("--auto-batch-mem-frac", type=float, default=0.7,
+                    help="Worst-case batch must stay under this fraction of the GPU memory.")
+    ap.add_argument("--auto-batch-tolerance", type=float, default=0.05,
+                    help="Sizes within this fraction of the best throughput count as equal; the smallest wins.")
+    ap.add_argument("--auto-batch-min-steps", type=int, default=100,
+                    help="Only candidates leaving at least this many optimizer steps per epoch.")
+    ap.add_argument("--auto-batch-pool", type=int, default=4096,
+                    help="Random train graphs read for the probe; the worst case is the largest B of them.")
+    ap.add_argument("--lr-batch-scaling", default="none", choices=["none", "sqrt", "linear"],
+                    help="Scale --lr from --lr-ref-batch to the batch size used: lr*sqrt(B/ref) (Adam rule), "
+                         "lr*B/ref, or unchanged. When not none, the EMA decay is also given at --lr-ref-batch "
+                         "(decay^(B/ref) per step: a fixed horizon in graphs).")
+    ap.add_argument("--lr-ref-batch", type=int, default=16,
+                    help="Batch size at which --lr (and --ema-decay) are defined when --lr-batch-scaling is not none.")
+    ap.add_argument("--lr-max", type=float, default=None,
+                    help="Upper limit on the lr after --lr-batch-scaling. Default: no limit.")
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--pin-memory", action="store_true", default=True)
     ap.add_argument("--prefetch-factor", type=int, default=2)
@@ -2220,8 +3068,9 @@ def main():
     ap.add_argument("--early-stop-min-delta", type=float, default=0.0)
     ap.add_argument(
         "--early-stop-monitor",
-        choices=["val_loss", "val_rmse_mean", "val_pt_mape", "val_pt_low_mape", "val_eta_mae", "val_phi_smape"],
-        default="val_pt_low_mape",
+        choices=["val_loss", "val_rmse_mean", "val_pt_mape", "val_pt_low_mape", "val_eta_mae", "val_phi_smape",
+                 "val_qop_low_mape"],
+        default="val_qop_low_mape",
     )
 
     ap.add_argument("--lr-schedule", choices=["plateau", "cosine"], default="plateau")
@@ -2245,6 +3094,37 @@ def main():
 
     ap.add_argument("--edge-dropout", type=float, default=0.0)
     ap.add_argument("--feat-noise-std", type=float, default=0.0)
+    ap.add_argument("--bending-features", dest="bending_features", action="store_true", default=True,
+                    help="add the signed bending angles in the r-z plane to every edge (computed in the model)")
+    ap.add_argument("--no-bending-features", dest="bending_features", action="store_false")
+    ap.add_argument("--bending-scale", type=float, default=100.0,
+                    help="bending angles enter as asinh(scale * angle), scale in 1/rad")
+    ap.add_argument("--front-node", choices=list(FRONT_NODE_MODES), default="both",
+                    help="mark the seed's front segment (the first node of every graph, where the target is "
+                         "defined): flag = node input flag, readout = its embedding next to the pooled one")
+    ap.add_argument("--pt-head", choices=list(PT_HEADS), default="qop_linear",
+                    help="pt slot: ptq = q*pT from the pooled graph (encoded by --pt-transform); qop = q/p from "
+                         "the pooled graph; qop_linear = q/p linear in the bending angles of the edges, with "
+                         "learned coefficients (needs no --bending-features). The q/p heads train on q/p and "
+                         "give q*pT = 1/(q/p cosh eta)")
+    ap.add_argument("--canonical-frame", choices=list(CANONICAL_FRAMES), default="octant_mirror",
+                    help="turn every graph into the frame of its front segment's toroid octant (octant: rotation "
+                         "by k pi/4; octant_mirror: also z -> -z with the charge flipped), with the cosine edge "
+                         "features replaced by float32 angles and the node encoder in float32")
+    ap.add_argument("--reflect-augment", type=float, default=0.5,
+                    help="training augmentation: probability to reflect a graph in phi (y -> -y, target phi -> -phi), "
+                         "a symmetry of the toroid; 0 = off")
+    ap.add_argument("--qop-uncertainty", choices=list(QOP_UNCERTAINTIES), default="gaussian",
+                    help="q/p heads: also predict the per-candidate sigma of q/p and train q/p on the negative "
+                         "log-likelihood (gaussian or laplace) instead of --loss-type; exported as the extra "
+                         "ONNX output prediction_sigma [1/GeV]")
+    ap.add_argument("--nll-beta", type=float, default=0.0,
+                    help="beta-NLL weight sigma^(2 beta): 0 = plain NLL, 1 = like a squared error")
+    ap.add_argument("--anchored-angles", dest="anchored_angles", action="store_true", default=True,
+                    help="predict eta and phi as residuals on the front segment's direction eta and position phi")
+    ap.add_argument("--no-anchored-angles", dest="anchored_angles", action="store_false")
+    ap.add_argument("--anchor-eta-scale", type=float, default=0.01, help="eta residual = scale * head output")
+    ap.add_argument("--anchor-phi-scale", type=float, default=0.05, help="phi residual = scale * head output [rad]")
 
     ap.add_argument("--ema", action="store_true", default=True)
     ap.add_argument("--no-ema", dest="ema", action="store_false")
@@ -2284,8 +3164,29 @@ def main():
         args.gat_edge_attn = False
         args.gatv2_edge_attn = False
 
-    if int(args.batch_size) < 1:
-        raise SystemExit(f"--batch-size must be >= 1, got {args.batch_size}")
+    args.batch_size_mode = "auto" if str(args.batch_size).lower() == "auto" else "fixed"
+    if args.batch_size_mode == "fixed":
+        try:
+            args.batch_size = int(args.batch_size)
+        except ValueError:
+            raise SystemExit(f"--batch-size must be an integer or 'auto', got {args.batch_size!r}")
+        if args.batch_size < 1:
+            raise SystemExit(f"--batch-size must be >= 1, got {args.batch_size}")
+    else:
+        args.batch_size = None  # chosen after the model is built
+        if min(args.auto_batch_candidates) < 1:
+            raise SystemExit("--auto-batch-candidates must be >= 1.")
+    if args.lr_ref_batch < 1:
+        raise SystemExit("--lr-ref-batch must be >= 1.")
+    if args.val_every < 1 or args.val_every_last < 0:
+        raise SystemExit("--val-every must be >= 1 and --val-every-last >= 0.")
+    if args.val_every > 1 and args.lr_schedule == "plateau":
+        print(f"[warn] --val-every {args.val_every} with --lr-schedule plateau: the plateau scheduler only "
+              f"steps on validated epochs, so its patience is in validations.", flush=True)
+    if args.lr_max is not None and args.lr_max <= 0:
+        raise SystemExit("--lr-max must be > 0.")
+    args.lr_base = float(args.lr)
+    args.ema_decay_base = float(args.ema_decay)
 
     try:
         faulthandler.enable(all_threads=True)
@@ -2347,7 +3248,7 @@ def main():
 
     index_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with timed_section("dataset_index", device=index_device, enabled=args.time) as tt:
-        ds = _register_runtime_dataset(H5TrackGraphDataset(
+        ds = _register_runtime_dataset(make_track_graph_dataset(
             paths,
             h5_index_retries=args.h5_index_retries,
             h5_index_retry_sleep=args.h5_index_retry_sleep,
@@ -2377,12 +3278,26 @@ def main():
 
     if args.max_train_graphs > 0:
         train_idx = train_idx[:args.max_train_graphs]
+    if 0 < args.max_val_graphs < val_idx.size:
+        # a fixed random subset (its own seed, not --seed): the same graphs for every run, so runs with
+        # different seeds or hyperparameters are compared on identical validation events
+        rng = np.random.default_rng(int(args.val_subset_seed))
+        val_idx = np.sort(rng.choice(val_idx, size=int(args.max_val_graphs), replace=False))
 
-    train_ds = torch.utils.data.Subset(ds, train_idx.tolist())
-    val_ds = torch.utils.data.Subset(ds, val_idx.tolist())
+    # numpy indices: a list of millions of Python ints would be pickled to every spawned worker
+    train_ds = torch.utils.data.Subset(ds, train_idx)
+    val_ds = torch.utils.data.Subset(ds, val_idx)
+
+    # Feature names and target of the data (packed parts); None for legacy H5 files, whose
+    # features are the v1 set. Stored in the checkpoint: export_TrackGraph_onnx.py writes them
+    # to the ONNX metadata that TrackGraphRegressorTool uses to pick its input features.
+    x_feature_names = getattr(ds, "x_feature_names", None)
+    edge_attr_feature_names = getattr(ds, "edge_attr_feature_names", None)
+    target_definition = getattr(ds, "target", None) or "legacy"
 
     train_sampler = DistributedSampler(
-        train_ds, num_replicas=ddp_world_size(), rank=ddp_rank(), shuffle=True, drop_last=True
+        train_ds, num_replicas=ddp_world_size(), rank=ddp_rank(), shuffle=True, drop_last=True,
+        seed=int(args.seed),  # the data order follows --seed (DistributedSampler's default is 0)
     ) if ddp_is_initialized() else None
     val_sampler = DistributedSampler(
         val_ds, num_replicas=ddp_world_size(), rank=ddp_rank(), shuffle=False, drop_last=False
@@ -2397,18 +3312,44 @@ def main():
     if ddp_is_main():
         print(f"[i] ddp world_size={ddp_world_size()} device={device}")
         print(f"[i] graphs: train={len(train_ds)} val={len(val_ds)} total={len(ds)} split={args.split_file}")
-        print(
-            f"[i] batch_size_per_gpu={args.batch_size} "
-            f"effective_global_batch={int(args.batch_size) * ddp_world_size()}"
-        )
 
     xdim, edim, ydim = infer_dims_from_subset(train_ds)
     ds._close_files()
     gc.collect()
     if ydim != 3:
         raise RuntimeError(f"Expected y_track dim=3, got {ydim}")
+    if x_feature_names is not None and len(x_feature_names) != xdim:
+        raise RuntimeError(f"x has {xdim} features but the files name {len(x_feature_names)}: {x_feature_names}")
+    if edge_attr_feature_names is not None and len(edge_attr_feature_names) != edim:
+        raise RuntimeError(
+            f"edge_attr has {edim} features but the files name {len(edge_attr_feature_names)}: "
+            f"{edge_attr_feature_names}"
+        )
+    if args.pt_head == "ptq" and args.qop_uncertainty != "none":
+        if ddp_is_main():
+            print(f"[i] --qop-uncertainty {args.qop_uncertainty} needs a q/p head: off for --pt-head ptq")
+        args.qop_uncertainty = "none"
+    needs_geometry = (args.bending_features or args.pt_head == "qop_linear" or args.canonical_frame != "none"
+                      or args.anchored_angles or args.reflect_augment > 0)
+    pos_cols, dir_cols = geometry_columns(x_feature_names) if needs_geometry else ([0, 1, 2], [3, 4, 5])
+    sector_col = sector_column(x_feature_names) if args.canonical_frame != "none" else -1
+    reflect_sector_col, reflect_edge_cols = -1, []
+    if args.reflect_augment > 0:
+        edge_names_known = list(edge_attr_feature_names or LEGACY_EDGE_FEATURE_NAMES)
+        unknown = [n for n in edge_names_known if n not in EDGE_FRAME_RULES]
+        if unknown:
+            raise ValueError(f"--reflect-augment: unknown parity of the edge features {unknown}")
+        reflect_sector_col = sector_column(x_feature_names)
+        reflect_edge_cols = [i for i, n in enumerate(edge_names_known) if n in EDGE_REFLECT_ODD]
     if ddp_is_main():
+        print(f"[i] derived inputs: bending_features={args.bending_features} (scale {args.bending_scale}/rad) "
+              f"front_node={args.front_node} canonical_frame={args.canonical_frame}")
+        print(f"[i] heads: pt_head={args.pt_head} anchored_angles={args.anchored_angles} "
+              f"(scales eta {args.anchor_eta_scale}, phi {args.anchor_phi_scale} rad); "
+              f"reflect_augment={args.reflect_augment} qop_uncertainty={args.qop_uncertainty} "
+              f"(nll_beta {args.nll_beta})")
         print(f"[i] xdim={xdim} edim={edim} ydim={ydim}")
+        print(f"[i] target={target_definition} edge features={edge_attr_feature_names or 'v1 (legacy H5)'}")
 
     model = TrackGraphRegressorGNN(
         xdim=xdim,
@@ -2428,7 +3369,56 @@ def main():
         fourier_max_exp=args.fourier_max_exp,
         graph_pool=args.graph_pool,
         phi_mode=args.phi_mode,
+        bending_features=args.bending_features,
+        bending_scale=args.bending_scale,
+        front_node=args.front_node,
+        pos_cols=pos_cols,
+        dir_cols=dir_cols,
+        pt_head=args.pt_head,
+        canonical_frame=args.canonical_frame,
+        anchored_angles=args.anchored_angles,
+        anchor_eta_scale=args.anchor_eta_scale,
+        anchor_phi_scale=args.anchor_phi_scale,
+        sector_col=sector_col,
+        edge_feature_names=edge_attr_feature_names,
+        qop_uncertainty=args.qop_uncertainty,
     ).to(device)
+
+    # ---- batch size (auto: probe this architecture on this GPU), then lr and EMA ----
+    if args.batch_size_mode == "auto":
+        auto_note = None
+        resume_path = _build_save_path(args, run_id)
+        if args.resume and os.path.exists(resume_path):
+            # a resumed run keeps the batch size it started with (scheduler and EMA depend on it)
+            prev = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if prev.get("batch_size"):
+                args.batch_size = int(prev["batch_size"])
+                auto_note = f"from checkpoint {resume_path}"
+            del prev
+        if args.batch_size is None:
+            probe_amp = bool(args.amp and device.type == "cuda")
+            probe_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+            args.batch_size, auto_note = choose_auto_batch_size(model, train_ds, device, args, probe_amp, probe_dtype)
+        if ddp_is_initialized():
+            t = torch.tensor([args.batch_size], device=device, dtype=torch.long)
+            dist.all_reduce(t, op=dist.ReduceOp.MIN)
+            args.batch_size = int(t.item())
+        if ddp_is_main():
+            print(f"[auto-batch] batch_size={args.batch_size} ({auto_note})", flush=True)
+    lr_factor = {"none": 1.0, "sqrt": math.sqrt(args.batch_size / args.lr_ref_batch),
+                 "linear": args.batch_size / args.lr_ref_batch}[args.lr_batch_scaling]
+    args.lr = args.lr_base * lr_factor
+    lr_capped = args.lr_max is not None and args.lr > float(args.lr_max)
+    if lr_capped:
+        args.lr = float(args.lr_max)
+    if args.lr_batch_scaling != "none":
+        # EMA decay given at --lr-ref-batch: same horizon in graphs whatever the batch size
+        args.ema_decay = args.ema_decay_base ** (args.batch_size / args.lr_ref_batch)
+    if ddp_is_main():
+        print(f"[i] batch_size_per_gpu={args.batch_size} effective_global_batch={args.batch_size * ddp_world_size()} "
+              f"lr={args.lr:.6g} (base {args.lr_base:.6g} x {lr_factor:.3f}, {args.lr_batch_scaling} from "
+              f"{args.lr_ref_batch}{', capped at --lr-max' if lr_capped else ''}) ema_decay={args.ema_decay:.6f}",
+              flush=True)
 
     if ddp_is_initialized():
         model = torch.nn.parallel.DistributedDataParallel(
@@ -2473,6 +3463,7 @@ def main():
         eps=args.target_scale_eps,
         pt_transform=args.pt_transform,
         pt_asinh_scale=args.pt_asinh_scale,
+        pt_head=args.pt_head,
     )
     ds._close_files()
 
@@ -2481,8 +3472,9 @@ def main():
     if ddp_is_main():
         print(f"[i] target_scale_mode={args.target_scale}", flush=True)
         print(f"[i] pt_transform={args.pt_transform} pt_asinh_scale={args.pt_asinh_scale}", flush=True)
-        print(f"[i] target_center_linear={target_center_2.detach().cpu().numpy()}  # [encoded_pt, eta]", flush=True)
-        print(f"[i] target_scale_linear ={target_scale_2.detach().cpu().numpy()}  # [encoded_pt, eta]", flush=True)
+        slot0_name = "encoded_pt" if args.pt_head == "ptq" else "q/p [1/GeV]"
+        print(f"[i] target_center_linear={target_center_2.detach().cpu().numpy()}  # [{slot0_name}, eta]", flush=True)
+        print(f"[i] target_scale_linear ={target_scale_2.detach().cpu().numpy()}  # [{slot0_name}, eta]", flush=True)
         print(f"[i] low_pt: threshold={args.low_pt_threshold} loss_weight={args.low_pt_loss_weight} "
               f"relative_weight={args.low_pt_relative_loss_weight} relative_floor={args.pt_relative_floor} "
               f"mape_floor={args.pt_mape_floor}", flush=True)
@@ -2546,6 +3538,9 @@ def main():
             "comparison_metrics": ["pt_low_mape", "eta_mae", "phi_smape"],
             "xdim": xdim,
             "edim": edim,
+            "x_feature_names": x_feature_names,
+            "edge_attr_feature_names": edge_attr_feature_names,
+            "target_definition": target_definition,
         }
         try:
             wandb_run = wandb.init(
@@ -2618,6 +3613,8 @@ def main():
         train_pt_low_mape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
         train_low_pt_count = torch.tensor(0.0, device=device, dtype=torch.float64)
         train_phi_smape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
+        train_qop_low_mape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
+        train_q_flip_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
 
         with timed_section("train_epoch_total", device, enabled=args.time):
             for batch in train_loader:
@@ -2638,6 +3635,10 @@ def main():
                         continue
                     fail_fast_bad_batch(batch, e, where="train/load_or_h2d")
 
+                if args.reflect_augment > 0.0 and model.training:
+                    x, edge_attr, y = reflect_augment(
+                        x, edge_attr, y, edge_index, batch_index, prob=args.reflect_augment, pos_cols=pos_cols,
+                        dir_cols=dir_cols, sector_col=reflect_sector_col, odd_edge_cols=reflect_edge_cols)
                 if args.feat_noise_std > 0.0 and model.training:
                     x = x + args.feat_noise_std * torch.randn_like(x)
 
@@ -2671,6 +3672,8 @@ def main():
                             low_pt_loss_weight=args.low_pt_loss_weight,
                             low_pt_relative_loss_weight=args.low_pt_relative_loss_weight,
                             pt_relative_floor=args.pt_relative_floor,
+                            qop_uncertainty=args.qop_uncertainty,
+                            nll_beta=args.nll_beta,
                         )
 
                     if not torch.isfinite(loss):
@@ -2723,6 +3726,8 @@ def main():
                 train_pt_low_mape_sum += metric_parts["pt_low_mape_sum"]
                 train_low_pt_count += metric_parts["low_pt_count"]
                 train_phi_smape_sum += metric_parts["phi_smape"]
+                train_qop_low_mape_sum += metric_parts["qop_low_mape_sum"]
+                train_q_flip_sum += metric_parts["q_flip"]
 
                 del x, edge_index, edge_attr, batch_index, y, pred_dict, loss, pieces, pred_metric, metric_parts
 
@@ -2741,6 +3746,8 @@ def main():
         ddp_all_reduce_sum(train_pt_low_mape_sum)
         ddp_all_reduce_sum(train_low_pt_count)
         ddp_all_reduce_sum(train_phi_smape_sum)
+        ddp_all_reduce_sum(train_qop_low_mape_sum)
+        ddp_all_reduce_sum(train_q_flip_sum)
 
         train_loss_mean = (train_loss / torch.clamp(train_graphs, min=1.0)).item()
         train_loss_parts_mean = (train_loss_parts / torch.clamp(train_graphs, min=1.0)).cpu().numpy()
@@ -2750,7 +3757,20 @@ def main():
         train_low_pt_n = int(round(train_low_pt_count.item()))
         train_pt_low_mape = (train_pt_low_mape_sum / train_low_pt_count).item() if train_low_pt_n > 0 else float("nan")
         train_phi_smape = (train_phi_smape_sum / torch.clamp(train_graphs, min=1.0)).item()
+        train_qop_low_mape = (train_qop_low_mape_sum / train_low_pt_count).item() if train_low_pt_n > 0 else float("nan")
+        train_q_flip = 100.0 * (train_q_flip_sum / torch.clamp(train_graphs, min=1.0)).item()
         train_rmse_mean = float(np.mean(train_rmse))
+
+        if not should_validate(epoch, args.epochs, args.val_every, args.val_every_last):
+            # sparse validation: no val line (the tuner's parser needs "| val loss="), patience counts epochs
+            if ddp_is_main():
+                print(f"[epoch {epoch:03d}] train loss={train_loss_mean:.5f} "
+                      f"pt_low_mape={train_pt_low_mape:.2f}% qop_low_mape={train_qop_low_mape:.2f}% "
+                      f"eta_mae={train_mae[1]:.5f} | no validation (--val-every {args.val_every}) | "
+                      f"lr={opt.param_groups[0]['lr']:.3e}", flush=True)
+                if args.early_stop:
+                    bad_epochs += 1
+            continue
 
         model.eval()
         val_loss = torch.tensor(0.0, device=device)
@@ -2763,6 +3783,9 @@ def main():
         val_pt_low_mape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
         val_low_pt_count = torch.tensor(0.0, device=device, dtype=torch.float64)
         val_phi_smape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
+        val_qop_low_mape_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
+        val_q_flip_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
+        val_cover_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
 
         eval_ctx = ema.apply_to(model) if ema is not None else nullcontext()
         with eval_ctx:
@@ -2804,6 +3827,8 @@ def main():
                             low_pt_loss_weight=args.low_pt_loss_weight,
                             low_pt_relative_loss_weight=args.low_pt_relative_loss_weight,
                             pt_relative_floor=args.pt_relative_floor,
+                            qop_uncertainty=args.qop_uncertainty,
+                            nll_beta=args.nll_beta,
                         )
 
                     if not torch.isfinite(loss):
@@ -2834,6 +3859,10 @@ def main():
                     val_pt_low_mape_sum += metric_parts["pt_low_mape_sum"]
                     val_low_pt_count += metric_parts["low_pt_count"]
                     val_phi_smape_sum += metric_parts["phi_smape"]
+                    val_qop_low_mape_sum += metric_parts["qop_low_mape_sum"]
+                    val_q_flip_sum += metric_parts["q_flip"]
+                    if "qop_cover68" in pieces:
+                        val_cover_sum += pieces["qop_cover68"].to(torch.float64) * float(y.shape[0])
 
                     del x, edge_index, edge_attr, batch_index, y, pred_dict, loss, pieces, pred_metric, metric_parts
 
@@ -2852,6 +3881,9 @@ def main():
         ddp_all_reduce_sum(val_pt_low_mape_sum)
         ddp_all_reduce_sum(val_low_pt_count)
         ddp_all_reduce_sum(val_phi_smape_sum)
+        ddp_all_reduce_sum(val_qop_low_mape_sum)
+        ddp_all_reduce_sum(val_q_flip_sum)
+        ddp_all_reduce_sum(val_cover_sum)
 
         val_loss_mean = (val_loss / torch.clamp(val_graphs, min=1.0)).item()
         val_loss_parts_mean = (val_loss_parts / torch.clamp(val_graphs, min=1.0)).cpu().numpy()
@@ -2861,6 +3893,12 @@ def main():
         val_low_pt_n = int(round(val_low_pt_count.item()))
         val_pt_low_mape = (val_pt_low_mape_sum / val_low_pt_count).item() if val_low_pt_n > 0 else float("nan")
         val_phi_smape = (val_phi_smape_sum / torch.clamp(val_graphs, min=1.0)).item()
+        val_qop_low_mape = (val_qop_low_mape_sum / val_low_pt_count).item() if val_low_pt_n > 0 else float("nan")
+        val_q_flip = 100.0 * (val_q_flip_sum / torch.clamp(val_graphs, min=1.0)).item()
+        # calibration of the uncertainty head: fraction of candidates within 1 sigma (68.3% if right;
+        # 75.7% for laplace, whose sigma is also the standard deviation)
+        val_sigma_cov68 = (100.0 * (val_cover_sum / torch.clamp(val_graphs, min=1.0)).item()
+                           if args.qop_uncertainty != "none" else float("nan"))
         val_rmse_mean = float(np.mean(val_rmse))
 
         if args.lr_schedule == "plateau":
@@ -2874,6 +3912,7 @@ def main():
             "val_pt_low_mape": val_pt_low_mape,
             "val_eta_mae": float(val_mae[1]),
             "val_phi_smape": val_phi_smape,
+            "val_qop_low_mape": val_qop_low_mape,
         }
         monitor_val = float(monitor_values[args.early_stop_monitor])
         improved = math.isfinite(monitor_val) and (best_monitor is None or monitor_val < best_monitor - args.early_stop_min_delta)
@@ -2884,11 +3923,11 @@ def main():
                 f"train loss={train_loss_mean:.5f} parts=({train_loss_parts_mean[0]:.5f},{train_loss_parts_mean[1]:.5f},{train_loss_parts_mean[2]:.5f}) "
                 f"pt_mape={train_pt_mape:.2f}% pt_low_mape={train_pt_low_mape:.2f}% low_pt_n={train_low_pt_n} "
                 f"eta_mae={train_mae[1]:.5f} eta_rmse={train_rmse[1]:.5f} phi_smape={train_phi_smape:.2f}% "
-                f"rmse_mean={train_rmse_mean:.4f} | "
+                f"rmse_mean={train_rmse_mean:.4f} qop_low_mape={train_qop_low_mape:.2f}% q_flip={train_q_flip:.2f}% | "
                 f"val loss={val_loss_mean:.5f} parts=({val_loss_parts_mean[0]:.5f},{val_loss_parts_mean[1]:.5f},{val_loss_parts_mean[2]:.5f}) "
                 f"pt_mape={val_pt_mape:.2f}% pt_low_mape={val_pt_low_mape:.2f}% low_pt_n={val_low_pt_n} "
                 f"eta_mae={val_mae[1]:.5f} eta_rmse={val_rmse[1]:.5f} phi_smape={val_phi_smape:.2f}% "
-                f"rmse_mean={val_rmse_mean:.4f} | "
+                f"rmse_mean={val_rmse_mean:.4f} qop_low_mape={val_qop_low_mape:.2f}% q_flip={val_q_flip:.2f}% sigma_cov68={val_sigma_cov68:.1f}% | "
                 f"lr={current_lr:.3e} | "
                 f"{args.early_stop_monitor}={monitor_val:.6f} {'(best)' if improved else ''}"
             )
@@ -2921,6 +3960,9 @@ def main():
                     "val/mae_phi": float(val_mae[2]),
                     "val/ptq_mape": float(val_pt_mape),
                     "val/ptq_low_mape": float(val_pt_low_mape),
+                    "val/qop_low_mape": float(val_qop_low_mape),
+                    "val/q_flip": float(val_q_flip),
+                    "val/sigma_cov68": float(val_sigma_cov68),
                     "val/low_pt_n": int(val_low_pt_n),
                     "val/phi_smape": float(val_phi_smape),
                     "val/rmse_ptq": float(val_rmse[0]),
@@ -2945,6 +3987,24 @@ def main():
                     "xdim": xdim,
                     "edim": edim,
                     "ydim": 3,
+                    "x_feature_names": x_feature_names,
+                    "edge_attr_feature_names": edge_attr_feature_names,
+                    "target_definition": target_definition,
+                    "bending_features": bool(args.bending_features),
+                    "bending_scale": float(args.bending_scale),
+                    "front_node": str(args.front_node),
+                    "pos_cols": list(pos_cols),
+                    "dir_cols": list(dir_cols),
+                    "pt_head": str(args.pt_head),
+                    "canonical_frame": str(args.canonical_frame),
+                    "anchored_angles": bool(args.anchored_angles),
+                    "anchor_eta_scale": float(args.anchor_eta_scale),
+                    "anchor_phi_scale": float(args.anchor_phi_scale),
+                    "sector_col": int(sector_col),
+                    "reflect_augment": float(args.reflect_augment),
+                    "qop_uncertainty": str(args.qop_uncertainty),
+                    "nll_beta": float(args.nll_beta),
+                    "val_sigma_cov68": val_sigma_cov68,
                     "hidden_dim": args.hidden_dim,
                     "layers": args.layers,
                     "dropout": args.dropout,
@@ -2956,6 +4016,10 @@ def main():
                     "edgeconv_aggr": args.edgeconv_aggr,
                     "graph_pool": args.graph_pool,
                     "batch_size": int(args.batch_size),
+                    "batch_size_mode": str(args.batch_size_mode),
+                    "lr_base": float(args.lr_base),
+                    "lr_batch_scaling": str(args.lr_batch_scaling),
+                    "lr_ref_batch": int(args.lr_ref_batch),
                     "loss_type": args.loss_type,
                     "fourier": args.fourier,
                     "fourier_base": args.fourier_base,
@@ -2974,6 +4038,8 @@ def main():
                     "pt_mape_floor": args.pt_mape_floor,
                     "val_pt_mape": val_pt_mape,
                     "val_pt_low_mape": val_pt_low_mape,
+                    "val_qop_low_mape": val_qop_low_mape,
+                    "val_q_flip": val_q_flip,
                     "val_low_pt_n": val_low_pt_n,
                     "val_eta_mae": float(val_mae[1]),
                     "val_eta_rmse": float(val_rmse[1]),
